@@ -845,7 +845,8 @@
                     this.playSound(state, "chips");
                 }
             } else if (type === "start") {
-                if (Object.keys(state.players).length >= MIN_PLAYERS) {
+                if (!state.gameStarted) this.seatQueue(state); // anyone still waiting plays this round
+                if (!state.gameStarted && Object.keys(state.players).length >= MIN_PLAYERS) {
                     state.winnerSummary = "";
                     state.deck = this.createDeck();
                     state.dealerHand = [state.deck.pop(), state.deck.pop()];
@@ -1111,6 +1112,15 @@
                     }
                 }
                 
+                // Safety net: nobody should be waiting in the queue between rounds. Every client
+                // writes the whole state, so a write from an older copy can put the queue back after
+                // the end of the round seated it.
+                if (!this.gameState.gameStarted && (this.gameState.queue || []).length > 0) {
+                    const before = JSON.stringify([this.gameState.queue, Object.keys(this.gameState.players)]);
+                    this.seatQueue(this.gameState);
+                    if (JSON.stringify([this.gameState.queue, Object.keys(this.gameState.players)]) !== before) changed = true;
+                }
+
                 if (changed) {
                     this.updateState({});
                 }
