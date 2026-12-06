@@ -714,6 +714,7 @@
                 currentHostUid: null,
                 winnerSummary: "",
                 advancedSettings: { doubleDown: true, split: true },
+                queue: [], // people waiting to sit down at the next round: [{ uid, name }]
                 lastSound: null,
                 history: []
             };
@@ -824,10 +825,18 @@
             const player = state.players[senderUid];
 
             if (type === "join") {
-                if (Object.keys(state.players).length < MAX_PLAYERS && !player) {
-                    const pos = [0, 1, 2, 3, 4, 5, 6].find(p => !Object.values(state.players).some(pl => pl.position === p));
-                    state.players[senderUid] = { uid: senderUid, position: pos, hand: [], status: 'waiting', trophies: 0, connected: true, disconnectTime: 0, chips: 1000, bet: 10 };
-                    this.playSound(state, "join");
+                if (!state.queue) state.queue = [];
+                const queued = state.queue.some(q => q.uid === senderUid);
+                if (!player && !queued) {
+                    if (state.gameStarted) {
+                        // A round is being played: wait in the queue and sit down when it ends.
+                        if (Object.keys(state.players).length + state.queue.length < MAX_PLAYERS) {
+                            state.queue.push({ uid: senderUid, name: scene.users[senderUid]?.name || "Player" });
+                            this.playSound(state, "join");
+                        }
+                    } else if (this.seatPlayer(state, senderUid)) {
+                        this.playSound(state, "join");
+                    }
                 }
             } else if (type === "adjust-bet" && player) {
                 if (!state.gameStarted) {
@@ -863,12 +872,19 @@
                     this.playSound(state, "start");
                 }
             } else if (type === "leave") {
-                delete state.players[senderUid];
-                if (data.playSound !== false) { // Only play sound if explicitly not false
-                    this.playSound(state, "leave");
-                }
-                if (state.currentPlayerId === senderUid) {
-                    this.nextTurn(state);
+                if (state.queue) state.queue = state.queue.filter(q => q.uid !== senderUid);
+                if (player) {
+                    // Remove them first, so they aren't paid out if they were the last to play; then the
+                    // turn goes to whoever sat after them.
+                    const index = Object.keys(state.players).indexOf(senderUid);
+                    const wasCurrent = state.gameStarted && state.currentPlayerId === senderUid;
+                    delete state.players[senderUid];
+                    if (data.playSound !== false) { // Only play sound if explicitly not false
+                        this.playSound(state, "leave");
+                    }
+                    if (wasCurrent) {
+                        this.nextTurn(state, index);
+                    }
                 }
             } else if (player && type === "hit") {
                 if (state.currentPlayerId === senderUid) {
@@ -942,11 +958,30 @@
             return state;
         }
 
-        nextTurn(state) {
+        // Gives a seat to a player. Returns false if the table is full.
+        seatPlayer(state, uid) {
+            if (state.players[uid] || Object.keys(state.players).length >= MAX_PLAYERS) return false;
+            const pos = [0, 1, 2, 3, 4, 5, 6].find(p => !Object.values(state.players).some(pl => pl.position === p));
+            state.players[uid] = { uid, position: pos, hand: [], status: 'waiting', trophies: 0, connected: true, disconnectTime: 0, chips: 1000, bet: 10 };
+            return true;
+        }
+
+        // After a round, everyone in the queue who is still in the space sits down.
+        seatQueue(state) {
+            const queue = state.queue || [];
+            state.queue = [];
+            for (const q of queue) {
+                if (!scene.users[q.uid]) continue; // left while waiting
+                if (!this.seatPlayer(state, q.uid)) state.queue.push(q); // table full: keep waiting
+            }
+        }
+
+        // nextIndex: where to look for the next player, when the current one was just removed.
+        nextTurn(state, nextIndex) {
             const uids = Object.keys(state.players);
-            const currentIndex = uids.indexOf(state.currentPlayerId);
-            if (currentIndex < uids.length - 1) {
-                state.currentPlayerId = uids[currentIndex + 1];
+            if (nextIndex === undefined) nextIndex = uids.indexOf(state.currentPlayerId) + 1;
+            if (nextIndex < uids.length) {
+                state.currentPlayerId = uids[nextIndex];
                 state.turnStartTime = Date.now();
             } else {
                 state.currentPlayerId = "dealer";
@@ -1024,6 +1059,9 @@
                 state.winnerSummary = "EVERYONE WINS! (Dealer Bust)";
                 this.playSound(state, "win");
             }
+
+            // The round is over: people waiting in the queue sit down for the next one.
+            this.seatQueue(state);
         }
 
         tick() {
@@ -1066,7 +1104,10 @@
 
                 if (this.gameState.gameStarted && this.gameState.currentPlayerId && this.gameState.currentPlayerId !== "dealer") {
                     if (ageOf(this.gameState.turnStartTime) > TURN_DURATION) {
-                        this.handleAction(this.gameState, this.gameState.currentPlayerId, "stand", {});
+                        // Out of time: they're removed from the table (they can join again for the next round).
+                        const uid = this.gameState.currentPlayerId;
+                        this.log(`Kicking ${uid} for running out of time.`);
+                        this.handleAction(this.gameState, uid, this.gameState.players[uid] ? "leave" : "stand", { playSound: true });
                         changed = true;
                     }
                 }
@@ -1112,6 +1153,8 @@
             // Update Central Hub
             const isPlayer = !!this.gameState.players[scene.localUser.uid];
             const numPlayers = Object.keys(this.gameState.players).length;
+            const queue = this.gameState.queue || [];
+            const isQueued = queue.some(q => q.uid === scene.localUser.uid);
 
             if (!this.gameState.gameStarted) {
                 if (this.ui.settingsRow) this.ui.settingsRow.SetStyles({ display: 'flex' });
@@ -1130,8 +1173,13 @@
                 if (this.ui.settingsRow) this.ui.settingsRow.SetStyles({ display: 'none' });
                 if (this.ui.creditLabel) this.ui.creditLabel.SetStyles({ display: 'none' });
                 this.ui.winnerLabel.SetStyles({ display: 'none' });
-                this.ui.statusLabel.SetStyles({ display: 'none' });
                 this.ui.startBtn.SetStyles({ display: 'none' });
+                if (queue.length > 0) {
+                    this.ui.statusLabel.text = `Joining next round: ${queue.map(q => q.name).join(", ")}`;
+                    this.ui.statusLabel.SetStyles({ display: 'flex', color: '#ffcc00' });
+                } else {
+                    this.ui.statusLabel.SetStyles({ display: 'none' });
+                }
             }
 
             // Update Dealer UI (Now in Central Hub)
@@ -1145,8 +1193,12 @@
                 this.renderHand(this.ui.dealerCards, this.gameState.dealerHand, !this.gameState.gameStarted && this.gameState.dealerHand.length > 0);
             }
 
-            this.ui.joinBtn.SetStyles({ display: (!isPlayer && !this.gameState.gameStarted) ? 'flex' : 'none' });
-            this.ui.leaveBtn.SetStyles({ display: isPlayer ? 'flex' : 'none' });
+            // During a round, JOIN puts you in the queue for the next one.
+            const hasRoom = numPlayers + queue.length < MAX_PLAYERS;
+            this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT ROUND" : "JOIN";
+            this.ui.joinBtn.SetStyles({ display: (!isPlayer && !isQueued && hasRoom) ? 'flex' : 'none' });
+            this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE";
+            this.ui.leaveBtn.SetStyles({ display: (isPlayer || isQueued) ? 'flex' : 'none' });
             this.ui.claimBtn.SetStyles({ display: (!this.isHost() && !this.gameState.gameStarted) ? 'flex' : 'none' });
 
             // Update Slices
