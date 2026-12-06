@@ -231,10 +231,9 @@
             }
         }
 
-        // Returns the rank display string — chess glyphs for K and Q
+        // Returns the rank display string: plain letters for J, Q and K (the Quest font has no chess
+        // glyphs, so they showed as squares)
         getRankDisplay(rank) {
-            if (rank === 'K') return '\u2654'; // ♔
-            if (rank === 'Q') return '\u2655'; // ♕
             return rank;
         }
 
