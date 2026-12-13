@@ -7,6 +7,21 @@
     const TURN_DURATION = 60 * 1000;
     const DISCONNECT_TIMEOUT_MS = 45000;
     const DOMAIN = "https://blackjack.firer.at/";
+    // --- How moves reach the table ---
+    // Everyone plays their hand at the same time. Each player writes what they want to do (join,
+    // bet, hit, stand...) only to their own space key, `<instance>_act_<uid>`, as a short list of
+    // numbered requests. Only the host writes the table itself: it reads every player's key, applies
+    // requests it hasn't applied yet (their ids are kept in the table, so a new host carries on), and
+    // saves the table. Nobody else's write can wipe out yours, however many press at once.
+    const ACTION_KEEP = 8; // requests kept in a player's key
+    // --- AI players ---
+    // The host can add AI players (ids starting "ai-") between rounds and choose how they play
+    // (state.aiLevel). The host plays their hands. When the table is full and a person joins, they
+    // take an AI's seat straight away.
+    //   easy: hits until somewhere around 15-17, never doubles or splits
+    //   hard: plays the standard basic-strategy chart against the dealer's face-up card
+    const AI_PREFIX = 'ai-';
+    const isAIId = uid => typeof uid === 'string' && uid.startsWith(AI_PREFIX);
 
     // --- Hearing distance ---
     // Sounds fade with the local player's distance from the game: full volume within `near` metres,
@@ -642,6 +657,10 @@
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN", "#2e7d32", () => this.sendAction("join"));
             this.ui.startBtn = await createBtn(buttonsRow, "START", "#1565c0", () => this.sendAction("start"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE", "#c62828", () => this.sendAction("leave"));
+            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai"));
+            this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai"));
+            this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
+                this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy' }));
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
@@ -715,7 +734,10 @@
                 advancedSettings: { doubleDown: true, split: true },
                 queue: [], // people waiting to sit down at the next round: [{ uid, name }]
                 lastSound: null,
-                history: []
+                history: [],
+                tableId: Math.random().toString(36).slice(2, 10), // marks requests meant for this table
+                seenActions: {}, // per player, the ids of requests already applied
+                aiLevel: 'hard'
             };
         }
 
@@ -736,6 +758,11 @@
         onSpaceStateChanged(e) {
             if (e.detail.changes.some(c => c.property === this.stateKey)) {
                 this.sync();
+            }
+            // A player's request: the host applies it straight away rather than on the next tick.
+            const prefix = `${this.stateKey}_act_`;
+            if (this.gameState && this.isHost() && e.detail.changes.some(c => String(c.property).startsWith(prefix))) {
+                if (this.applyPlayerActions(this.gameState)) this.updateState({});
             }
         }
 
@@ -794,29 +821,48 @@
 
         // --- Actions ---
 
-        async sendAction(type, data = {}, senderUid = null) {
-            if (!scene || !scene.spaceState) return;
-            const uid = senderUid || scene.localUser.uid;
-            
-            const raw = scene.spaceState.public[this.stateKey];
-            let state;
-            try {
-                state = raw ? JSON.parse(raw) : this.getDefaultState();
-            } catch (e) {
-                state = this.getDefaultState();
-            }
+        actionKey(uid) {
+            return `${this.stateKey}_act_${uid}`;
+        }
 
-            const newState = this.handleAction(state, uid, type, data);
-            if (newState) {
-                // If the host triggered a sound, sync it
-                if (newState._triggerSound) {
-                    newState.lastSound = { file: newState._triggerSound, ts: Date.now() };
-                    delete newState._triggerSound;
-                }
-                
-                await scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(newState) });
-                this.sync();
+        // Puts a request in our own key for the host to apply (see the note at the top).
+        async sendAction(type, data = {}) {
+            if (!scene || !scene.spaceState || !scene.localUser) return;
+            const uid = scene.localUser.uid;
+            const key = this.actionKey(uid);
+            if (!this._myActions) {
+                // Carry on from what is already in our key (from before a reload)
+                try { this._myActions = (JSON.parse(scene.spaceState.public[key] || '{}').actions) || []; } catch (e) { this._myActions = []; }
             }
+            const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+            // The table this request is for: only once the host has saved one (before that, any table).
+            const table = scene.spaceState.public[this.stateKey] && this.gameState ? this.gameState.tableId : undefined;
+            this._myActions = [...this._myActions, { id, type, data, table }].slice(-ACTION_KEEP);
+            await scene.SetPublicSpaceProps({ [key]: JSON.stringify({ actions: this._myActions }) });
+        }
+
+        // Host: applies every player's requests that haven't been applied yet. True if any were.
+        applyPlayerActions(state) {
+            if (!scene || !scene.spaceState || !state.tableId) return false;
+            const prefix = `${this.stateKey}_act_`;
+            if (!state.seenActions) state.seenActions = {};
+            let changed = false;
+            for (const [key, raw] of Object.entries(scene.spaceState.public || {})) {
+                if (!key.startsWith(prefix) || !raw) continue;
+                const uid = key.slice(prefix.length);
+                let list;
+                try { list = JSON.parse(raw).actions || []; } catch (e) { continue; }
+                const seen = state.seenActions[uid] || [];
+                for (const a of list) {
+                    if (!a || seen.includes(a.id)) continue;
+                    seen.push(a.id);
+                    // Requests made at an earlier table (before the state was cleared) are ignored.
+                    if (!a.table || a.table === state.tableId) this.handleAction(state, uid, a.type, a.data || {});
+                    changed = true;
+                }
+                state.seenActions[uid] = seen.slice(-ACTION_KEEP * 2);
+            }
+            return changed;
         }
 
         handleAction(state, senderUid, type, data) {
@@ -829,14 +875,36 @@
                 if (!player && !queued) {
                     if (state.gameStarted) {
                         // A round is being played: wait in the queue and sit down when it ends.
+                        const aiSeat = Object.keys(state.players).find(isAIId);
                         if (Object.keys(state.players).length + state.queue.length < MAX_PLAYERS) {
                             state.queue.push({ uid: senderUid, name: scene.users[senderUid]?.name || "Player" });
                             this.playSound(state, "join");
+                        } else if (aiSeat) {
+                            this.takeAISeat(state, aiSeat, senderUid);
                         }
                     } else if (this.seatPlayer(state, senderUid)) {
                         this.playSound(state, "join");
+                    } else {
+                        const aiSeat = Object.keys(state.players).find(isAIId);
+                        if (aiSeat) this.takeAISeat(state, aiSeat, senderUid);
                     }
                 }
+            } else if (type === "add-ai") {
+                if (senderUid === state.currentHostUid && !state.gameStarted) {
+                    const taken = new Set(Object.values(state.players).map(p => p.name));
+                    let n = 1;
+                    while (taken.has(`AI ${n}`)) n++;
+                    const id = AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                    if (this.seatPlayer(state, id, `AI ${n}`)) {
+                        state.players[id].ai = true;
+                        this.playSound(state, "join");
+                    }
+                }
+            } else if (type === "remove-ai") {
+                const ais = Object.keys(state.players).filter(isAIId);
+                if (senderUid === state.currentHostUid && ais.length) this.handleAction(state, ais[ais.length - 1], "leave", {});
+            } else if (type === "set-ai-level") {
+                if (senderUid === state.currentHostUid && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
             } else if (type === "adjust-bet" && player) {
                 if (!state.gameStarted) {
                     player.bet += data.amount;
@@ -853,6 +921,8 @@
                     for (const pid in state.players) {
                         const p = state.players[pid];
                         if (p.chips <= 0) p.chips = 1000;
+                        if (isAIId(pid)) p.bet = [10, 20, 30, 50, 100][Math.floor(Math.random() * 5)];
+                        delete p._aiStop; // the easy AI picks a new total to stop at each round
                         if (p.bet > p.chips) p.bet = p.chips;
                         
                         p.chips -= p.bet;
@@ -861,14 +931,15 @@
                         p.splitHand = null;
                         p.activeHandIndex = 1;
                         p.status = 'playing';
+                        p.actedThisRound = false;
                         delete p.result;
                         delete p.splitResult;
                         delete p.doubled;
                         delete p.splitDoubled;
                     }
                     state.gameStarted = true;
-                    state.currentPlayerId = Object.keys(state.players)[0];
-                    state.turnStartTime = Date.now();
+                    state.currentPlayerId = null; // everyone plays at once
+                    state.turnStartTime = Date.now(); // the round's timer
                     this.playSound(state, "start");
                 }
             } else if (type === "leave") {
@@ -876,18 +947,15 @@
                 if (player) {
                     // Remove them first, so they aren't paid out if they were the last to play; then the
                     // turn goes to whoever sat after them.
-                    const index = Object.keys(state.players).indexOf(senderUid);
-                    const wasCurrent = state.gameStarted && state.currentPlayerId === senderUid;
                     delete state.players[senderUid];
                     if (data.playSound !== false) { // Only play sound if explicitly not false
                         this.playSound(state, "leave");
                     }
-                    if (wasCurrent) {
-                        this.nextTurn(state, index);
-                    }
+                    this.checkRoundEnd(state); // they may have been the last one still playing
                 }
             } else if (player && type === "hit") {
-                if (state.currentPlayerId === senderUid) {
+                if (state.gameStarted && player.status === 'playing') {
+                    player.actedThisRound = true;
                     const activeHand = player.activeHandIndex === 2 ? player.splitHand : player.hand;
                     activeHand.push(state.deck.pop());
                     this.playSound(state, "deal");
@@ -895,28 +963,26 @@
                         this.playSound(state, "bust");
                         if (player.activeHandIndex === 1 && player.splitHand) {
                             player.activeHandIndex = 2;
-                            state.turnStartTime = Date.now();
                         } else {
                             player.status = player.splitHand ? 'stand' : 'bust'; // If busted on second hand, overall state is 'stand' for resolution
-                            this.nextTurn(state);
+                            this.checkRoundEnd(state);
                         }
-                    } else {
-                        state.turnStartTime = Date.now();
                     }
                 }
             } else if (player && type === "stand") {
-                if (state.currentPlayerId === senderUid) {
+                if (state.gameStarted && player.status === 'playing') {
+                    player.actedThisRound = true;
                     this.playSound(state, "knock");
                     if (player.activeHandIndex === 1 && player.splitHand) {
                         player.activeHandIndex = 2;
-                        state.turnStartTime = Date.now();
                     } else {
                         player.status = 'stand';
-                        this.nextTurn(state);
+                        this.checkRoundEnd(state);
                     }
                 }
             } else if (player && type === "double-down") {
-                if (state.advancedSettings.doubleDown && state.currentPlayerId === senderUid) {
+                if (state.advancedSettings.doubleDown && state.gameStarted && player.status === 'playing') {
+                    player.actedThisRound = true;
                     const activeHand = player.activeHandIndex === 2 ? player.splitHand : player.hand;
                     if (activeHand.length === 2 && player.chips >= player.bet) {
                         player.chips -= player.bet;
@@ -931,39 +997,44 @@
 
                         if (player.activeHandIndex === 1 && player.splitHand) {
                             player.activeHandIndex = 2;
-                            state.turnStartTime = Date.now();
                         } else {
                             player.status = 'stand';
-                            this.nextTurn(state);
+                            this.checkRoundEnd(state);
                         }
                     }
                 }
             } else if (player && type === "split") {
-                if (state.advancedSettings.split && state.currentPlayerId === senderUid) {
+                if (state.advancedSettings.split && state.gameStarted && player.status === 'playing') {
+                    player.actedThisRound = true;
                     if (player.hand.length === 2 && player.hand[0].rank === player.hand[1].rank && !player.splitHand && player.chips >= player.bet) {
                         player.chips -= player.bet;
                         player.splitHand = [player.hand.pop()];
                         player.hand.push(state.deck.pop());
                         player.splitHand.push(state.deck.pop());
                         player.activeHandIndex = 1;
-                        state.turnStartTime = Date.now();
                         this.playSound(state, "deal");
                     }
                 }
-            } else if (!player && type === "stand" && state.currentPlayerId === senderUid) {
-                // Defensive turn advancement if player is missing
-                this.nextTurn(state);
             }
 
             return state;
         }
 
         // Gives a seat to a player. Returns false if the table is full.
-        seatPlayer(state, uid) {
+        seatPlayer(state, uid, name) {
             if (state.players[uid] || Object.keys(state.players).length >= MAX_PLAYERS) return false;
             const pos = [0, 1, 2, 3, 4, 5, 6].find(p => !Object.values(state.players).some(pl => pl.position === p));
-            state.players[uid] = { uid, position: pos, hand: [], status: 'waiting', trophies: 0, connected: true, disconnectTime: 0, chips: 1000, bet: 10 };
+            state.players[uid] = { uid, name: name || scene.users[uid]?.name || "Player", position: pos, hand: [], status: 'waiting', trophies: 0, connected: true, disconnectTime: 0, chips: 1000, bet: 10 };
             return true;
+        }
+
+        // A person takes over an AI's seat: its place, and its hand if a round is on.
+        takeAISeat(state, aiId, uid) {
+            const ai = state.players[aiId];
+            delete state.players[aiId];
+            state.players[uid] = { ...ai, uid, name: scene.users[uid]?.name || "Player", trophies: 0, connected: true, disconnectTime: 0 };
+            delete state.players[uid].ai;
+            this.playSound(state, "join");
         }
 
         // After a round, everyone in the queue who is still in the space sits down.
@@ -976,17 +1047,12 @@
             }
         }
 
-        // nextIndex: where to look for the next player, when the current one was just removed.
-        nextTurn(state, nextIndex) {
-            const uids = Object.keys(state.players);
-            if (nextIndex === undefined) nextIndex = uids.indexOf(state.currentPlayerId) + 1;
-            if (nextIndex < uids.length) {
-                state.currentPlayerId = uids[nextIndex];
-                state.turnStartTime = Date.now();
-            } else {
-                state.currentPlayerId = "dealer";
-                this.resolveDealer(state);
-            }
+        // Once nobody is still playing, the dealer plays and the round is settled.
+        checkRoundEnd(state) {
+            if (!state.gameStarted) return;
+            if (Object.values(state.players).some(p => p.status === 'playing')) return;
+            state.currentPlayerId = "dealer";
+            this.resolveDealer(state);
         }
 
         resolveDealer(state) {
@@ -1045,7 +1111,7 @@
 
                 if (totalWins > 0) {
                     p.trophies = (p.trophies || 0) + totalWins;
-                    const name = scene.users[pid]?.name || "Player";
+                    const name = p.name || scene.users[pid]?.name || "Player";
                     winners.push(`${name} (+${totalChipsWon} 🪙)`);
                 }
             }
@@ -1062,6 +1128,63 @@
 
             // The round is over: people waiting in the queue sit down for the next one.
             this.seatQueue(state);
+        }
+
+        // Host: plays the AI players' hands, each move a second or two after the last.
+        driveAI(state) {
+            if (!state.gameStarted) { this._aiNext = {}; return false; }
+            if (!this._aiNext) this._aiNext = {};
+            const up = state.dealerHand && state.dealerHand[0];
+            const upVal = !up ? 10 : up.rank === 'A' ? 11 : ['J', 'Q', 'K'].includes(up.rank) ? 10 : parseInt(up.rank, 10);
+            let changed = false;
+            for (const [uid, p] of Object.entries(state.players)) {
+                if (!isAIId(uid) || p.status !== 'playing') continue;
+                const now = Date.now();
+                if (!this._aiNext[uid]) this._aiNext[uid] = now + 1000 + Math.random() * 1500;
+                if (now < this._aiNext[uid]) continue;
+                this._aiNext[uid] = now + 1000 + Math.random() * 1000;
+                const move = this.aiMove(state, p, upVal);
+                this.handleAction(state, uid, move, {});
+                changed = true;
+            }
+            return changed;
+        }
+
+        // The AI's choice for its active hand: "hit", "stand", "double-down" or "split".
+        aiMove(state, p, up) {
+            const hand = p.activeHandIndex === 2 ? (p.splitHand || []) : p.hand;
+            const total = this.calculateHandValue(hand);
+            if (state.aiLevel === 'easy') {
+                if (!p._aiStop) p._aiStop = 15 + Math.floor(Math.random() * 3);
+                return total < p._aiStop ? "hit" : "stand";
+            }
+            const rules = state.advancedSettings || {};
+            const two = hand.length === 2;
+            const canDouble = two && rules.doubleDown && p.chips >= p.bet;
+            // Pairs: always split aces and eights; nines against 2-6 and 8-9; sevens, sixes,
+            // threes and twos against a low card
+            if (two && rules.split && !p.splitHand && hand[0].rank === hand[1].rank && p.chips >= p.bet) {
+                const r = hand[0].rank;
+                if (r === 'A' || r === '8') return "split";
+                if (r === '9' && up !== 7 && up < 10) return "split";
+                if ((r === '7' || r === '3' || r === '2') && up <= 7) return "split";
+                if (r === '6' && up <= 6) return "split";
+            }
+            // Soft totals (an ace counted as 11)
+            const hardTotal = hand.reduce((t, c) => t + (c.rank === 'A' ? 1 : ['J', 'Q', 'K'].includes(c.rank) ? 10 : parseInt(c.rank, 10)), 0);
+            const soft = hand.some(c => c.rank === 'A') && hardTotal + 10 === total;
+            if (soft) {
+                if (total >= 19) return "stand";
+                if (total === 18) return (canDouble && up >= 3 && up <= 6) ? "double-down" : (up >= 9 ? "hit" : "stand");
+                return (canDouble && up >= 4 && up <= 6) ? "double-down" : "hit";
+            }
+            if (total >= 17) return "stand";
+            if (total >= 13) return up <= 6 ? "stand" : "hit";
+            if (total === 12) return (up >= 4 && up <= 6) ? "stand" : "hit";
+            if (total === 11) return canDouble ? "double-down" : "hit";
+            if (total === 10) return (canDouble && up <= 9) ? "double-down" : "hit";
+            if (total === 9) return (canDouble && up >= 3 && up <= 6) ? "double-down" : "hit";
+            return "hit";
         }
 
         tick() {
@@ -1081,7 +1204,7 @@
                     const playerUids = Object.keys(this.gameState.players);
                     for (const uid of playerUids) {
                         const p = this.gameState.players[uid];
-                        if (!p) continue;
+                        if (!p || isAIId(uid)) continue; // AI players never disconnect
                         const isConnected = !!scene.users[uid];
                         
                         if (p.connected !== isConnected) {
@@ -1102,14 +1225,29 @@
                     }
                 }
 
-                if (this.gameState.gameStarted && this.gameState.currentPlayerId && this.gameState.currentPlayerId !== "dealer") {
-                    if (ageOf(this.gameState.turnStartTime) > TURN_DURATION) {
-                        // Out of time: they're removed from the table (they can join again for the next round).
-                        const uid = this.gameState.currentPlayerId;
-                        this.log(`Kicking ${uid} for running out of time.`);
-                        this.handleAction(this.gameState, uid, this.gameState.players[uid] ? "leave" : "stand", { playSound: true });
-                        changed = true;
+                // The state may not exist yet: write it, so requests have a table to go to.
+                if (!this.gameState.tableId) this.gameState.tableId = Math.random().toString(36).slice(2, 10);
+                if (!scene.spaceState.public[this.stateKey] || !JSON.parse(scene.spaceState.public[this.stateKey]).tableId) changed = true;
+                if (this.applyPlayerActions(this.gameState)) changed = true;
+                if (this.driveAI(this.gameState)) changed = true;
+
+                if (this.gameState.gameStarted && ageOf(this.gameState.turnStartTime) > TURN_DURATION) {
+                    // Out of time: anyone still playing stands. Someone who let the clock run out
+                    // twice in a row without touching their hand is taken off the table (they can join again).
+                    for (const [uid, p] of Object.entries(this.gameState.players)) {
+                        if (p.status !== 'playing') continue;
+                        p.idleRounds = p.actedThisRound ? 0 : (p.idleRounds || 0) + 1;
+                        if (p.idleRounds >= 2) {
+                            this.log(`Removing ${uid}: out of time twice.`);
+                            this.handleAction(this.gameState, uid, "leave", { playSound: true });
+                        } else {
+                            p.status = 'stand';
+                        }
                     }
+                    this.checkRoundEnd(this.gameState);
+                    changed = true;
+                } else if (this.gameState.gameStarted) {
+                    for (const p of Object.values(this.gameState.players)) if (p.actedThisRound) p.idleRounds = 0;
                 }
                 
                 // Safety net: nobody should be waiting in the queue between rounds. Every client
@@ -1142,7 +1280,7 @@
                 }
 
                 const pid = player.uid;
-                const isMyTurn = this.gameState.currentPlayerId === pid;
+                const isMyTurn = this.gameState.gameStarted && player.status === 'playing'; // still playing this round
 
                 if (isMyTurn && this.gameState.turnStartTime && this.gameState.gameStarted) {
                     const timeLeft = Math.max(0, Math.ceil((TURN_DURATION - ageOf(this.gameState.turnStartTime)) / 1000));
@@ -1204,8 +1342,15 @@
 
             // During a round, JOIN puts you in the queue for the next one.
             const hasRoom = numPlayers + queue.length < MAX_PLAYERS;
-            this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT ROUND" : "JOIN";
-            this.ui.joinBtn.SetStyles({ display: (!isPlayer && !isQueued && hasRoom) ? 'flex' : 'none' });
+            const numAI = Object.keys(this.gameState.players).filter(isAIId).length;
+            const takesAISeat = !hasRoom && numAI > 0; // a full table with an AI: joining takes its seat now
+            this.ui.joinBtn.text = this.gameState.gameStarted && !takesAISeat ? "JOIN NEXT ROUND" : "JOIN";
+            this.ui.joinBtn.SetStyles({ display: (!isPlayer && !isQueued && (hasRoom || takesAISeat)) ? 'flex' : 'none' });
+            const hostBetween = this.isHost() && !this.gameState.gameStarted;
+            this.ui.addAIBtn.SetStyles({ display: hostBetween && hasRoom ? 'flex' : 'none' });
+            this.ui.removeAIBtn.SetStyles({ display: hostBetween && numAI > 0 ? 'flex' : 'none' });
+            this.ui.aiLevelBtn.text = this.gameState.aiLevel === 'easy' ? "AI: EASY" : "AI: HARD";
+            this.ui.aiLevelBtn.SetStyles({ display: hostBetween && numAI > 0 ? 'flex' : 'none' });
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE";
             this.ui.leaveBtn.SetStyles({ display: (isPlayer || isQueued) ? 'flex' : 'none' });
             this.ui.claimBtn.SetStyles({ display: (!this.isHost() && !this.gameState.gameStarted) ? 'flex' : 'none' });
@@ -1223,7 +1368,7 @@
                     continue;
                 }
 
-                const isMyTurn = this.gameState.currentPlayerId === pid;
+                const isMyTurn = this.gameState.gameStarted && player.status === 'playing'; // still playing this round
                 if (slice.wedgeMat) {
                     if (isMyTurn) {
                         slice.wedgeMat.color = new BS.Vector4(0.4, 1.0, 0.4, 1); // Vibrant Green
@@ -1245,7 +1390,7 @@
                         valStr = `[${this.calculateHandValue(player.hand)} | ${this.calculateHandValue(player.splitHand)}]`;
                     }
                 }
-                slice.nameText.text = (scene.users[pid]?.name || "Player") + ` (🪙${chips} | 🏆${trophies}) ${valStr}`;
+                slice.nameText.text = (player.name || scene.users[pid]?.name || "Player") + ` (🪙${chips} | 🏆${trophies}) ${valStr}`;
                 
                 if (player.result) {
                     slice.nameText.text += ` - ${player.result}`;
