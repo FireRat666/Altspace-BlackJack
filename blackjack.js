@@ -4,6 +4,7 @@
 
     const MAX_PLAYERS = 7;
     const MIN_PLAYERS = 1;
+    const DECKS = 2; // decks in the shoe (kept small: the whole shoe is saved in the space state)
     const TURN_DURATION = 60 * 1000;
     const DISCONNECT_TIMEOUT_MS = 45000;
     const DOMAIN = "https://blackjack.firer.at/";
@@ -666,7 +667,7 @@
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
             });
             this.ui.claimBtn = await createBtn(buttonsRow, "CLAIM HOST", "#e69900", () => {
-                if (!this.isHost()) this.updateState({ currentHostUid: scene.localUser.uid });
+                if (!this.isHost() && this.mayClaimHost(this.ui.claimBtn)) this.updateState({ currentHostUid: scene.localUser.uid });
             });
 
             const creditLabel = panel.CreateLabel(undefined, rootEl);
@@ -679,6 +680,21 @@
         }
 
         // --- State Management ---
+
+        // CLAIM HOST only works when the current host has left the space, or for the space owner, so a
+        // passer-by can't take over a game in progress.
+        mayClaimHost(button) {
+            const host = this.gameState && this.gameState.currentHostUid;
+            const me = scene.localUser && String(scene.localUser.uid);
+            const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
+            if (!host || !(scene.users || {})[host] || (owner && owner === me)) return true;
+            if (button) {
+                const old = button.text;
+                button.text = "HOST IS HERE";
+                setTimeout(() => { button.text = old; }, 2000);
+            }
+            return false;
+        }
 
         isHost() {
             if (!scene || !scene.localUser) return false;
@@ -776,7 +792,20 @@
 
         // --- Game Logic ---
 
+        // A shoe of DECKS shuffled decks, so a full table with splits can't run out.
         createDeck() {
+            const deck = [];
+            for (let d = 0; d < DECKS; d++) deck.push(...this.createSingleDeck());
+            return this.shuffle(deck);
+        }
+
+        // Takes the next card, starting a fresh shoe if this one is empty.
+        drawCard(state) {
+            if (!state.deck || state.deck.length === 0) state.deck = this.createDeck();
+            return state.deck.pop();
+        }
+
+        createSingleDeck() {
             const suits = ['hearts', 'diamonds', 'clubs', 'spades'];
             const ranks = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'];
             const deck = [];
@@ -788,7 +817,7 @@
                     deck.push({ suit, rank, val, id: Math.random().toString(36).substr(2, 9) });
                 }
             }
-            return this.shuffle(deck);
+            return deck;
         }
 
         shuffle(array) {
@@ -917,7 +946,7 @@
                 if (!state.gameStarted && Object.keys(state.players).length >= MIN_PLAYERS) {
                     state.winnerSummary = "";
                     state.deck = this.createDeck();
-                    state.dealerHand = [state.deck.pop(), state.deck.pop()];
+                    state.dealerHand = [this.drawCard(state), this.drawCard(state)];
                     for (const pid in state.players) {
                         const p = state.players[pid];
                         if (p.chips <= 0) p.chips = 1000;
@@ -927,7 +956,7 @@
                         
                         p.chips -= p.bet;
                         
-                        p.hand = [state.deck.pop(), state.deck.pop()];
+                        p.hand = [this.drawCard(state), this.drawCard(state)];
                         p.splitHand = null;
                         p.activeHandIndex = 1;
                         p.status = 'playing';
@@ -941,6 +970,15 @@
                     state.currentPlayerId = null; // everyone plays at once
                     state.turnStartTime = Date.now(); // the round's timer
                     this.playSound(state, "start");
+                    // The dealer checks for blackjack first: if they have one, the round is settled at
+                    // once (nobody can double or split into it). A player dealt a blackjack has nothing
+                    // to decide, so they stand straight away.
+                    const dealerBJ = this.isBlackjack(state.dealerHand);
+                    for (const pid in state.players) {
+                        const p = state.players[pid];
+                        if (dealerBJ || this.isBlackjack(p.hand)) p.status = 'stand';
+                    }
+                    this.checkRoundEnd(state);
                 }
             } else if (type === "leave") {
                 if (state.queue) state.queue = state.queue.filter(q => q.uid !== senderUid);
@@ -957,7 +995,7 @@
                 if (state.gameStarted && player.status === 'playing') {
                     player.actedThisRound = true;
                     const activeHand = player.activeHandIndex === 2 ? player.splitHand : player.hand;
-                    activeHand.push(state.deck.pop());
+                    activeHand.push(this.drawCard(state));
                     this.playSound(state, "deal");
                     if (this.calculateHandValue(activeHand) > 21) {
                         this.playSound(state, "bust");
@@ -986,7 +1024,7 @@
                     const activeHand = player.activeHandIndex === 2 ? player.splitHand : player.hand;
                     if (activeHand.length === 2 && player.chips >= player.bet) {
                         player.chips -= player.bet;
-                        activeHand.push(state.deck.pop());
+                        activeHand.push(this.drawCard(state));
                         this.playSound(state, "deal");
                         
                         if (player.activeHandIndex === 2) {
@@ -1009,8 +1047,8 @@
                     if (player.hand.length === 2 && player.hand[0].rank === player.hand[1].rank && !player.splitHand && player.chips >= player.bet) {
                         player.chips -= player.bet;
                         player.splitHand = [player.hand.pop()];
-                        player.hand.push(state.deck.pop());
-                        player.splitHand.push(state.deck.pop());
+                        player.hand.push(this.drawCard(state));
+                        player.splitHand.push(this.drawCard(state));
                         player.activeHandIndex = 1;
                         this.playSound(state, "deal");
                     }
@@ -1055,18 +1093,30 @@
             this.resolveDealer(state);
         }
 
+        isBlackjack(hand) {
+            return !!hand && hand.length === 2 && this.calculateHandValue(hand) === 21;
+        }
+
         resolveDealer(state) {
-            while (this.calculateHandValue(state.dealerHand) < 17) {
-                state.dealerHand.push(state.deck.pop());
+            // The dealer only draws if someone still has a hand that hasn't bust.
+            const live = Object.values(state.players).some(p =>
+                (p.hand && p.hand.length && this.calculateHandValue(p.hand) <= 21) ||
+                (p.splitHand && this.calculateHandValue(p.splitHand) <= 21));
+            while (live && this.calculateHandValue(state.dealerHand) < 17) {
+                state.dealerHand.push(this.drawCard(state));
             }
             state.gameStarted = false;
             state.currentPlayerId = null;
             const dealerVal = this.calculateHandValue(state.dealerHand);
+            const dealerBJ = this.isBlackjack(state.dealerHand);
             const winners = [];
 
+            // A blackjack (two-card 21) beats any other 21, and loses to nothing but a dealer blackjack.
             const evaluateHand = (handVal, dealerV, isBlackjack) => {
                 if (handVal > 21) return 'BUST';
-                if (isBlackjack && dealerV !== 21) return 'BLACKJACK';
+                if (isBlackjack && dealerBJ) return 'PUSH';
+                if (isBlackjack) return 'BLACKJACK';
+                if (dealerBJ) return 'LOSE';
                 if (dealerV > 21 || handVal > dealerV) return 'WIN';
                 if (handVal === dealerV) return 'PUSH';
                 return 'LOSE';
