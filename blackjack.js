@@ -168,7 +168,10 @@
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
             game._hostGone = null;
-            if (game._hostOut && now - game._hostOut.since >= HOST_AWAY_MS) return seated[0];
+            // The host keeps running the game until the replacement has saved itself as host, so
+            // there is never a gap with nobody hosting while the clients' timers disagree.
+            const local = scene.localUser && String(scene.localUser.uid);
+            if (game._hostOut && now - game._hostOut.since >= HOST_AWAY_MS && local !== String(host)) return seated[0];
             return host;
         }
         if (host) {
@@ -720,7 +723,7 @@
             if (button.text !== text) button.text = text;
         }
         takeHost() {
-            this.updateState({ currentHostUid: scene.localUser.uid, hostOpen: false });
+            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false });
         }
         setHostOpen(open) {
             this.updateState({ hostOpen: open });
@@ -734,7 +737,11 @@
             if (isStaff(me) || !host || !users[host] || state.hostOpen) return true;
             const players = state.players || {};
             let reason = null;
-            if (this._hostWatch && this._hostWatch.uid === host && Date.now() - this._hostWatch.since < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
+            // hostSince is saved with the state when the host changes, so a reload doesn't restart the
+            // cooldown. States saved before it existed fall back to when this client saw the change.
+            const sinceChange = state.hostSince ? Date.now() - state.hostSince
+                : (this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity);
+            if (sinceChange < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
             else if (players[host]) reason = "HOST IS PLAYING";
             else if (!players[me]) reason = "JOIN FIRST";
             if (!reason) return true;
@@ -1295,6 +1302,7 @@
                 if (this.gameState.currentHostUid !== scene.localUser.uid) {
                     this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
                     this.gameState.currentHostUid = scene.localUser.uid;
+                    this.gameState.hostSince = Date.now();
                     this.gameState.hostOpen = false;
                     changed = true;
                 }
