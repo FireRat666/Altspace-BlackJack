@@ -163,6 +163,7 @@
         const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
+        if (state && state.hostSince) ageOf(state.hostSince); // start its age on this device's clock (see hostChangeAge)
         const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
@@ -737,11 +738,7 @@
             if (isStaff(me) || !host || !users[host] || state.hostOpen) return true;
             const players = state.players || {};
             let reason = null;
-            // hostSince is saved with the state when the host changes, so a reload doesn't restart the
-            // cooldown. States saved before it existed fall back to when this client saw the change.
-            const sinceChange = state.hostSince ? Date.now() - state.hostSince
-                : (this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity);
-            if (sinceChange < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
+            if (this.hostChangeAge(state, host) < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
             else if (players[host]) reason = "HOST IS PLAYING";
             else if (!players[me]) reason = "JOIN FIRST";
             if (!reason) return true;
@@ -751,6 +748,18 @@
                 setTimeout(() => this.updateHostButton(button), 2100);
             }
             return false;
+        }
+
+        // How long ago the host changed. Players' clocks can disagree, so it is counted on this device's
+        // clock from when this device saw the change (hostFor notes it every tick). Only a change that
+        // was already there when this device loaded (a reload) uses hostSince, the writer's clock, as
+        // there is nothing else to go by. States saved before hostSince existed fall back to when this
+        // client saw the host.
+        hostChangeAge(state, host) {
+            if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
+            const seen = ageOf(state.hostSince);
+            const seenAtLoad = this.readyTime && Date.now() - seen <= this.readyTime + HOST_GRACE_MS;
+            return seenAtLoad ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
         isHost() {
