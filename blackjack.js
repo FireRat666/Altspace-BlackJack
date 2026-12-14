@@ -15,6 +15,13 @@
     // requests it hasn't applied yet (their ids are kept in the table, so a new host carries on), and
     // saves the table. Nobody else's write can wipe out yours, however many press at once.
     const ACTION_KEEP = 8; // requests kept in a player's key
+    // A player's key holds { kind: ACTION_KIND, actions: [...] }. Only keys with that kind are read as
+    // requests, so another table's state whose name happens to start with our prefix is never mistaken for one.
+    const ACTION_KIND = 'bj-actions';
+    // Tables saved by this version carry protocol: PROTOCOL. An older script still running as host
+    // rewrites the whole table without it and never reads players' request keys.
+    const PROTOCOL = 2;
+    const ROUND_ACTIONS = ['hit', 'stand', 'double-down', 'split']; // only count in the round they were made for
     // --- AI players ---
     // The host can add AI players (ids starting "ai-") between rounds and choose how they play
     // (state.aiLevel). The host plays their hands. When the table is full and a person joins, they
@@ -131,9 +138,12 @@
     // be minutes or hours apart. So a stored timestamp is never compared with this device's clock:
     // it's treated as a marker, and its age is counted from when this device first saw it.
     const firstSeen = new Map();
-    function ageOf(ts) {
-        if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
-        return Date.now() - firstSeen.get(ts);
+    // `event` names what the timestamp belongs to (a host's tenure, a player's timer), so a new
+    // event gets a fresh age even if its timestamp matches an earlier one.
+    function ageOf(ts, event = '') {
+        const key = `${event}|${ts}`;
+        if (!firstSeen.has(key)) firstSeen.set(key, Date.now());
+        return Date.now() - firstSeen.get(key);
     }
 
     // --- Host ---
@@ -163,10 +173,7 @@
         const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
-        if (state && state.hostSince) ageOf(state.hostSince); // start its age on this device's clock (see hostChangeAge)
-        // The host's tenure in the state this device loaded at startup (null if it had no host): only
-        // that one predates this device, so only it may use the writer's clock (see hostChangeAge).
-        if (game._initialHostSince === undefined && game.readyTime) game._initialHostSince = (host && state && state.hostSince) || null;
+        if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
         const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
@@ -770,7 +777,7 @@
         // client saw the host.
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
-            const seen = ageOf(state.hostSince);
+            const seen = ageOf(state.hostSince, `host:${host}`);
             return state.hostSince === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
@@ -784,6 +791,9 @@
             const raw = scene.spaceState.public[this.stateKey];
             try {
                 const newState = raw ? JSON.parse(raw) : this.getDefaultState();
+                // The host tenure in the first state this device reads (none, if it has no host): only that
+                // one predates this device, so only it may use the writer's clock (see hostChangeAge).
+                if (this._initialHostSince === undefined) this._initialHostSince = (newState && newState.currentHostUid && newState.hostSince) || null;
                 if (JSON.stringify(this.gameState) !== JSON.stringify(newState)) {
                     const hadState = !!this.gameState;
                     const oldSound = this.gameState ? this.gameState.lastSound : null;
@@ -818,6 +828,7 @@
         getDefaultState() {
             return {
                 players: {},
+                protocol: PROTOCOL,
                 dealerHand: [],
                 deck: [],
                 gameStarted: false,
@@ -843,6 +854,8 @@
             if (this.gameState._triggerSound) {
                 this.gameState.lastSound = { file: this.gameState._triggerSound, ts: Date.now() };
                 delete this.gameState._triggerSound;
+                // Our own echo matches what we already hold, so sync won't play it: play it here, once.
+                this.playLocalSound(this.gameState.lastSound.file);
             }
 
             scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(this.gameState) });
@@ -939,13 +952,19 @@
             const key = this.actionKey(uid);
             if (!this._myActions) {
                 // Carry on from what is already in our key (from before a reload)
-                try { this._myActions = (JSON.parse(scene.spaceState.public[key] || '{}').actions) || []; } catch (e) { this._myActions = []; }
+                try {
+                    const saved = JSON.parse(scene.spaceState.public[key] || '{}');
+                    this._myActions = saved && saved.kind === ACTION_KIND && Array.isArray(saved.actions) ? saved.actions : [];
+                } catch (e) { this._myActions = []; }
             }
+            if (!Array.isArray(this._myActions)) this._myActions = [];
             const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
             // The table this request is for: only once the host has saved one (before that, any table).
             const table = scene.spaceState.public[this.stateKey] && this.gameState ? this.gameState.tableId : undefined;
-            this._myActions = [...this._myActions, { id, type, data, table }].slice(-ACTION_KEEP);
-            await scene.SetPublicSpaceProps({ [key]: JSON.stringify({ actions: this._myActions }) });
+            // Moves in a round name the round, so one pressed just as a round ended can't land in the next.
+            const round = ROUND_ACTIONS.includes(type) && this.gameState ? this.gameState.roundId : undefined;
+            this._myActions = [...this._myActions, { id, type, data, table, round }].slice(-ACTION_KEEP);
+            await scene.SetPublicSpaceProps({ [key]: JSON.stringify({ kind: ACTION_KIND, actions: this._myActions }) });
         }
 
         // Host: applies every player's requests that haven't been applied yet. True if any were.
@@ -958,13 +977,19 @@
                 if (!key.startsWith(prefix) || !raw) continue;
                 const uid = key.slice(prefix.length);
                 let list;
-                try { list = JSON.parse(raw).actions || []; } catch (e) { continue; }
+                try {
+                    const saved = JSON.parse(raw);
+                    if (!saved || saved.kind !== ACTION_KIND || !Array.isArray(saved.actions)) continue;
+                    list = saved.actions;
+                } catch (e) { continue; }
                 const seen = state.seenActions[uid] || [];
                 for (const a of list) {
                     if (!a || seen.includes(a.id)) continue;
                     seen.push(a.id);
                     // Requests made at an earlier table (before the state was cleared) are ignored.
-                    if (!a.table || a.table === state.tableId) this.handleAction(state, uid, a.type, a.data || {});
+                    // A move made for another round (one that has ended) is dropped too.
+                    const staleRound = ROUND_ACTIONS.includes(a.type) && a.round !== undefined && a.round !== state.roundId;
+                    if ((!a.table || a.table === state.tableId) && !staleRound) this.handleAction(state, uid, a.type, a.data || {});
                     changed = true;
                 }
                 state.seenActions[uid] = seen.slice(-ACTION_KEEP * 2);
@@ -1045,6 +1070,7 @@
                         delete p.splitDoubled;
                     }
                     state.gameStarted = true;
+                    state.roundId = Math.random().toString(36).slice(2, 10);
                     state.currentPlayerId = null; // everyone plays at once
                     state.turnStartTime = Date.now(); // the round's timer
                     this.playSound(state, "start");
@@ -1072,6 +1098,7 @@
             } else if (player && type === "hit") {
                 if (state.gameStarted && player.status === 'playing') {
                     player.actedThisRound = true;
+                    player.idleRounds = 0;
                     const activeHand = player.activeHandIndex === 2 ? player.splitHand : player.hand;
                     activeHand.push(this.drawCard(state));
                     this.playSound(state, "deal");
@@ -1088,6 +1115,7 @@
             } else if (player && type === "stand") {
                 if (state.gameStarted && player.status === 'playing') {
                     player.actedThisRound = true;
+                    player.idleRounds = 0;
                     this.playSound(state, "knock");
                     if (player.activeHandIndex === 1 && player.splitHand) {
                         player.activeHandIndex = 2;
@@ -1099,6 +1127,7 @@
             } else if (player && type === "double-down") {
                 if (state.advancedSettings.doubleDown && state.gameStarted && player.status === 'playing') {
                     player.actedThisRound = true;
+                    player.idleRounds = 0;
                     const activeHand = player.activeHandIndex === 2 ? player.splitHand : player.hand;
                     if (activeHand.length === 2 && player.chips >= player.bet) {
                         player.chips -= player.bet;
@@ -1122,6 +1151,7 @@
             } else if (player && type === "split") {
                 if (state.advancedSettings.split && state.gameStarted && player.status === 'playing') {
                     player.actedThisRound = true;
+                    player.idleRounds = 0;
                     if (player.hand.length === 2 && player.hand[0].rank === player.hand[1].rank && !player.splitHand && player.chips >= player.bet) {
                         player.chips -= player.bet;
                         player.splitHand = [player.hand.pop()];
@@ -1315,6 +1345,21 @@
             return "hit";
         }
 
+        // The table as saved, or null if it is missing, isn't valid JSON or has no tableId yet.
+        savedTable() {
+            const raw = scene.spaceState && scene.spaceState.public[this.stateKey];
+            if (!raw) return null;
+            try { const t = JSON.parse(raw); return t && t.tableId ? t : null; } catch (e) { return null; }
+        }
+
+        // True when a host who is here runs an older script (see PROTOCOL): it won't see our requests.
+        olderHostRunning() {
+            const t = this.savedTable() || (scene.spaceState && scene.spaceState.public[this.stateKey] ? this.gameState : null);
+            const host = t && t.currentHostUid;
+            if (!host || !scene.localUser || String(host) === String(scene.localUser.uid)) return false;
+            return t.protocol !== PROTOCOL && !!(scene.users || {})[host];
+        }
+
         tick() {
             if (!this.gameState || !scene.localUser) return;
             if (this.isHost()) {
@@ -1357,7 +1402,8 @@
 
                 // The state may not exist yet: write it, so requests have a table to go to.
                 if (!this.gameState.tableId) this.gameState.tableId = Math.random().toString(36).slice(2, 10);
-                if (!scene.spaceState.public[this.stateKey] || !JSON.parse(scene.spaceState.public[this.stateKey]).tableId) changed = true;
+                if (!this.savedTable()) changed = true;
+                if (this.gameState.protocol !== PROTOCOL) { this.gameState.protocol = PROTOCOL; changed = true; }
                 if (this.applyPlayerActions(this.gameState)) changed = true;
                 if (this.driveAI(this.gameState)) changed = true;
 
@@ -1484,7 +1530,11 @@
             this.ui.aiLevelBtn.SetStyles({ display: hostBetween && numAI > 0 ? 'flex' : 'none' });
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE";
             this.ui.leaveBtn.SetStyles({ display: (isPlayer || isQueued) ? 'flex' : 'none' });
-            this.ui.claimBtn.SetStyles({ display: (!this.isHost() && !this.gameState.gameStarted) ? 'flex' : 'none' });
+            this.ui.claimBtn.SetStyles({ display: 'flex' }); // CLAIM/TAKE HOST for others, GIVE UP/KEEP HOST for the host
+            if (this.olderHostRunning()) {
+                this.ui.statusLabel.text = "This table runs an older version: everyone needs to rejoin";
+                this.ui.statusLabel.SetStyles({ display: 'flex', color: '#ff7043' });
+            }
 
             // Update Slices
             for (let i = 0; i < MAX_PLAYERS; i++) {
