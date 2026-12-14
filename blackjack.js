@@ -21,7 +21,10 @@
     // Tables saved by this version carry protocol: PROTOCOL. An older script still running as host
     // rewrites the whole table without it and never reads players' request keys.
     const PROTOCOL = 2;
-    const ROUND_ACTIONS = ['hit', 'stand', 'double-down', 'split']; // only count in the round they were made for
+    // Requests that only count in the round they were made for. START names the round before it, so a
+    // second press can't deal another round once the first has started.
+    const ROUND_ACTIONS = ['hit', 'stand', 'double-down', 'split', 'start'];
+    const HAND_ACTIONS = ['hit', 'stand', 'double-down', 'split']; // also name the hand they were for (after a split)
     // --- AI players ---
     // The host can add AI players (ids starting "ai-") between rounds and choose how they play
     // (state.aiLevel). The host plays their hands. When the table is full and a person joins, they
@@ -778,7 +781,8 @@
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
             const seen = ageOf(state.hostSince, `host:${host}`);
-            return state.hostSince === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // The same tenure as at load: the same host and the same hostSince.
+            return `${host}|${state.hostSince}` === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
         isHost() {
@@ -793,7 +797,10 @@
                 const newState = raw ? JSON.parse(raw) : this.getDefaultState();
                 // The host tenure in the first state this device reads (none, if it has no host): only that
                 // one predates this device, so only it may use the writer's clock (see hostChangeAge).
-                if (this._initialHostSince === undefined) this._initialHostSince = (newState && newState.currentHostUid && newState.hostSince) || null;
+                if (this._initialHostSince === undefined) this._initialHostSince = (newState && newState.currentHostUid && newState.hostSince) ? `${newState.currentHostUid}|${newState.hostSince}` : null;
+                // Note when this device first saw the round start, even if it isn't drawing the table
+                // (culled): a host taking over mid-round then knows how long it has been running.
+                if (newState && newState.gameStarted && newState.turnStartTime) ageOf(newState.turnStartTime);
                 if (JSON.stringify(this.gameState) !== JSON.stringify(newState)) {
                     const hadState = !!this.gameState;
                     const oldSound = this.gameState ? this.gameState.lastSound : null;
@@ -829,6 +836,7 @@
             return {
                 players: {},
                 protocol: PROTOCOL,
+                roundId: Math.random().toString(36).slice(2, 10), // the round to come: START names it
                 dealerHand: [],
                 deck: [],
                 gameStarted: false,
@@ -960,7 +968,10 @@
             if (!Array.isArray(this._myActions)) this._myActions = [];
             const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
             // The table this request is for: only once the host has saved one (before that, any table).
-            const table = scene.spaceState.public[this.stateKey] && this.gameState ? this.gameState.tableId : undefined;
+            const saved = this.savedTable();
+            const table = saved ? saved.tableId : undefined;
+            const me = this.gameState && this.gameState.players[uid];
+            if (HAND_ACTIONS.includes(type) && me) data = { ...data, hand: me.activeHandIndex || 1 };
             // Moves in a round name the round, so one pressed just as a round ended can't land in the next.
             const round = ROUND_ACTIONS.includes(type) && this.gameState ? this.gameState.roundId : undefined;
             this._myActions = [...this._myActions, { id, type, data, table, round }].slice(-ACTION_KEEP);
@@ -989,7 +1000,10 @@
                     // Requests made at an earlier table (before the state was cleared) are ignored.
                     // A move made for another round (one that has ended) is dropped too.
                     const staleRound = ROUND_ACTIONS.includes(a.type) && a.round !== undefined && a.round !== state.roundId;
-                    if ((!a.table || a.table === state.tableId) && !staleRound) this.handleAction(state, uid, a.type, a.data || {});
+                    // A move for the other hand of a split (the first one finished meanwhile) is dropped too.
+                    const p = state.players[uid];
+                    const staleHand = HAND_ACTIONS.includes(a.type) && p && a.data && a.data.hand !== undefined && a.data.hand !== (p.activeHandIndex || 1);
+                    if ((!a.table || a.table === state.tableId) && !staleRound && !staleHand) this.handleAction(state, uid, a.type, a.data || {});
                     changed = true;
                 }
                 state.seenActions[uid] = seen.slice(-ACTION_KEEP * 2);
@@ -1034,9 +1048,9 @@
                 }
             } else if (type === "remove-ai") {
                 const ais = Object.keys(state.players).filter(isAIId);
-                if (senderUid === state.currentHostUid && ais.length) this.handleAction(state, ais[ais.length - 1], "leave", {});
+                if (senderUid === state.currentHostUid && !state.gameStarted && ais.length) this.handleAction(state, ais[ais.length - 1], "leave", {});
             } else if (type === "set-ai-level") {
-                if (senderUid === state.currentHostUid && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
+                if (senderUid === state.currentHostUid && !state.gameStarted && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
             } else if (type === "adjust-bet" && player) {
                 if (!state.gameStarted) {
                     player.bet += data.amount;
@@ -1126,10 +1140,10 @@
                 }
             } else if (player && type === "double-down") {
                 if (state.advancedSettings.doubleDown && state.gameStarted && player.status === 'playing') {
-                    player.actedThisRound = true;
-                    player.idleRounds = 0;
                     const activeHand = player.activeHandIndex === 2 ? player.splitHand : player.hand;
                     if (activeHand.length === 2 && player.chips >= player.bet) {
+                        player.actedThisRound = true;
+                        player.idleRounds = 0;
                         player.chips -= player.bet;
                         activeHand.push(this.drawCard(state));
                         this.playSound(state, "deal");
@@ -1150,9 +1164,9 @@
                 }
             } else if (player && type === "split") {
                 if (state.advancedSettings.split && state.gameStarted && player.status === 'playing') {
-                    player.actedThisRound = true;
-                    player.idleRounds = 0;
                     if (player.hand.length === 2 && player.hand[0].rank === player.hand[1].rank && !player.splitHand && player.chips >= player.bet) {
+                        player.actedThisRound = true;
+                        player.idleRounds = 0;
                         player.chips -= player.bet;
                         player.splitHand = [player.hand.pop()];
                         player.hand.push(this.drawCard(state));
@@ -1357,7 +1371,7 @@
             const t = this.savedTable() || (scene.spaceState && scene.spaceState.public[this.stateKey] ? this.gameState : null);
             const host = t && t.currentHostUid;
             if (!host || !scene.localUser || String(host) === String(scene.localUser.uid)) return false;
-            return t.protocol !== PROTOCOL && !!(scene.users || {})[host];
+            return (t.protocol !== PROTOCOL || String(t.protocolHost) !== String(host)) && !!(scene.users || {})[host];
         }
 
         tick() {
@@ -1403,7 +1417,12 @@
                 // The state may not exist yet: write it, so requests have a table to go to.
                 if (!this.gameState.tableId) this.gameState.tableId = Math.random().toString(36).slice(2, 10);
                 if (!this.savedTable()) changed = true;
-                if (this.gameState.protocol !== PROTOCOL) { this.gameState.protocol = PROTOCOL; changed = true; }
+                // Advertise that this host reads request keys (an older host keeps the field but not the uid).
+                if (this.gameState.protocol !== PROTOCOL || this.gameState.protocolHost !== this.gameState.currentHostUid) {
+                    this.gameState.protocol = PROTOCOL;
+                    this.gameState.protocolHost = this.gameState.currentHostUid;
+                    changed = true;
+                }
                 if (this.applyPlayerActions(this.gameState)) changed = true;
                 if (this.driveAI(this.gameState)) changed = true;
 
