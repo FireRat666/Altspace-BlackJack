@@ -177,7 +177,8 @@
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
         if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
-        const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
+        // Only time sitting out while a game is on counts (not lobby time).
+        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
@@ -876,7 +877,8 @@
             }
             // A player's request: the host applies it straight away rather than on the next tick.
             const prefix = `${this.stateKey}_act_`;
-            if (this.gameState && this.isHost() && e.detail.changes.some(c => String(c.property).startsWith(prefix))) {
+            // Only the saved host applies requests: an elected host takes over in tick(), in the same write.
+            if (this.gameState && this.isSavedHost() && e.detail.changes.some(c => String(c.property).startsWith(prefix))) {
                 if (this.applyPlayerActions(this.gameState)) this.updateState({});
             }
         }
@@ -937,13 +939,9 @@
                     total += card.val;
                 }
             }
-            for (let i = 0; i < aces; i++) {
-                if (total + 11 <= 21) {
-                    total += 11;
-                } else {
-                    total += 1;
-                }
-            }
+            // Every ace counts 1, and one of them 11 if that doesn't bust (A+A+K is 12, not 22).
+            total += aces;
+            if (aces > 0 && total + 10 <= 21) total += 10;
             return total;
         }
 
@@ -1052,7 +1050,8 @@
             } else if (type === "set-ai-level") {
                 if (senderUid === state.currentHostUid && !state.gameStarted && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
             } else if (type === "adjust-bet" && player) {
-                if (!state.gameStarted) {
+                // Only the bet buttons' steps.
+                if (!state.gameStarted && [-50, -10, 10, 50].includes(data.amount)) {
                     player.bet += data.amount;
                     if (player.bet < 10) player.bet = 10;
                     if (player.bet > player.chips) player.bet = player.chips;
@@ -1094,7 +1093,10 @@
                     const dealerBJ = this.isBlackjack(state.dealerHand);
                     for (const pid in state.players) {
                         const p = state.players[pid];
-                        if (dealerBJ || this.isBlackjack(p.hand)) p.status = 'stand';
+                        if (dealerBJ || this.isBlackjack(p.hand)) {
+                            p.status = 'stand';
+                            p.idleRounds = 0; // nothing to decide this round: it doesn't count as idle
+                        }
                     }
                     this.checkRoundEnd(state);
                 }
