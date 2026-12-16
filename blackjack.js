@@ -809,6 +809,10 @@
                 // Note when this device first saw the round start, even if it isn't drawing the table
                 // (culled): a host taking over mid-round then knows how long it has been running.
                 if (newState && newState.gameStarted && newState.turnStartTime) ageOf(newState.turnStartTime);
+                // Every state seen (also while culled, or between ticks): the host's sitting-out time starts
+                // again once the host has sat down or the host has changed (see hostFor).
+                if (this._hostOut && newState && (String(newState.currentHostUid) !== String(this._hostOut.uid) ||
+                    (newState.players && newState.players[newState.currentHostUid]))) this._hostOut = null;
                 if (JSON.stringify(this.gameState) !== JSON.stringify(newState)) {
                     const hadState = !!this.gameState;
                     const oldSound = this.gameState ? this.gameState.lastSound : null;
