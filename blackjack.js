@@ -177,16 +177,23 @@
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
         if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
-        // Only time sitting out while a game is on counts (not lobby time).
-        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host);
-        if (!out) game._hostOut = null;
-        else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
+        // Only time sitting out while a round is on counts (not time between rounds), added up over rounds
+        // until the host sits down or the host changes.
+        const sittingOut = !!host && !seated.includes(host) && !isStaff(host);
+        if (!sittingOut || (game._hostOut && game._hostOut.uid !== host)) game._hostOut = null;
+        if (sittingOut) {
+            const running = !!(state && state.gameStarted) && seated.length > 0;
+            const o = game._hostOut || (game._hostOut = { uid: host, total: 0, since: null });
+            if (running && o.since === null) o.since = now;
+            else if (!running && o.since !== null) { o.total += now - o.since; o.since = null; }
+        }
+        const awayMs = game._hostOut ? game._hostOut.total + (game._hostOut.since !== null ? now - game._hostOut.since : 0) : 0;
         if (host && users[host]) {
             game._hostGone = null;
             // The host keeps running the game until the replacement has saved itself as host, so
             // there is never a gap with nobody hosting while the clients' timers disagree.
             const local = scene.localUser && String(scene.localUser.uid);
-            if (game._hostOut && now - game._hostOut.since >= HOST_AWAY_MS && local !== String(host)) return seated[0];
+            if (awayMs >= HOST_AWAY_MS && seated.length > 0 && local !== String(host)) return seated[0];
             return host;
         }
         if (host) {
