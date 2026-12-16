@@ -673,7 +673,7 @@
 
             const buttonsRow = panel.CreateVisualElement(rootEl);
             await buttonsRow.Async();
-            buttonsRow.SetStyles({ flexDirection: 'row', backgroundColor: 'rgba(0,0,0,0)' });
+            buttonsRow.SetStyles({ display: 'flex', width: '100%', flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0)' });
 
             const createBtn = async (parent, text, color, handler) => {
                 const btn = panel.CreateButton(parent);
