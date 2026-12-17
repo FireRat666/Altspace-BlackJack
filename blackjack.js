@@ -900,7 +900,11 @@
                 this.playLocalSound(this.gameState.lastSound.file);
             }
 
-            scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(this.gameState) });
+            this._unsaved = false;
+            try {
+                const saving = scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(this.gameState) });
+                if (saving && typeof saving.catch === 'function') saving.catch(e => { this.log("Saving the table failed; trying again", e); this._unsaved = true; });
+            } catch (e) { this.log("Saving the table failed; trying again", e); this._unsaved = true; }
             this.updateUI();
         }
 
@@ -1053,7 +1057,7 @@
                     seen.push(a.id);
                     // Requests made at an earlier table (before the state was cleared) are ignored.
                     // A move made for another round (one that has ended) is dropped too.
-                    const staleRound = ROUND_ACTIONS.includes(a.type) && a.round !== undefined && a.round !== state.roundId;
+                    const staleRound = ROUND_ACTIONS.includes(a.type) && a.round !== state.roundId; // also one naming no round
                     // A move for the other hand of a split (the first one finished meanwhile) is dropped too.
                     const p = state.players[uid];
                     // So is one pressed before a split was applied (the hands it was for have been dealt again).
@@ -1257,7 +1261,8 @@
         takeAISeat(state, aiId, uid) {
             const ai = state.players[aiId];
             delete state.players[aiId];
-            state.players[uid] = { ...ai, uid, name: scene.users[uid]?.name || "Player", trophies: 0, connected: true, disconnectTime: 0 };
+            // Keeps the AI's hand and bet; the person's own time-out count starts afresh.
+            state.players[uid] = { ...ai, uid, name: scene.users[uid]?.name || "Player", trophies: 0, connected: true, disconnectTime: 0, actedThisRound: false, idleRounds: 0 };
             delete state.players[uid].ai;
             this.playSound(state, "join");
         }
@@ -1487,6 +1492,13 @@
 
                 // The state may not exist yet: write it, so requests have a table to go to.
                 if (!this.gameState.tableId) this.gameState.tableId = Math.random().toString(36).slice(2, 10);
+                // Every table has a round marker, so a move or START always names the round it was for.
+                if (!this.gameState.roundId) { this.gameState.roundId = Math.random().toString(36).slice(2, 10); changed = true; }
+                // A save that failed is made again (the requests it applied are already marked as applied).
+                if (this._unsaved) { this._unsaved = false; changed = true; }
+                // In a round, the time left is saved every 10 s (see roundTimeLeft).
+                const rc = this.gameState.roundClock;
+                if (this.gameState.gameStarted && (!rc || rc.round !== this.gameState.roundId || ageOf(`${rc.round}|${rc.left}`, 'roundLeft') >= 10000)) changed = true;
                 if (!this.savedTable()) changed = true;
                 // Advertise that this host reads request keys (an older host keeps the field but not the uid).
                 if (this.gameState.protocol !== PROTOCOL || this.gameState.protocolHost !== this.gameState.currentHostUid) {
