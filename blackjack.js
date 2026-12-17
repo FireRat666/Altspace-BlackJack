@@ -624,10 +624,11 @@
                 await scene.WaitForEndOfFrame();
                 toggle.SetProperty('value', initialValue ? 'true' : 'false');
                 toggle.On('change', async (e) => {
-                    if (this.isHost()) {
+                    // Only the saved host changes the rules (checked again after the wait: the host may have changed).
+                    if (this.isSavedHost()) {
                         let val = e.detail?.value;
                         if (val === undefined) val = await toggle.GetProperty('value');
-                        if (this.gameState && this.gameState.advancedSettings) {
+                        if (this.isSavedHost() && this.gameState && this.gameState.advancedSettings) {
                             const patch = { advancedSettings: { ...this.gameState.advancedSettings, [key]: val === 'true' } };
                             this.updateState(patch);
                         }
@@ -808,7 +809,11 @@
                 if (this._initialHostSince === undefined) this._initialHostSince = (newState && newState.currentHostUid && newState.hostSince) ? `${newState.currentHostUid}|${newState.hostSince}` : null;
                 // Note when this device first saw the round start, even if it isn't drawing the table
                 // (culled): a host taking over mid-round then knows how long it has been running.
-                if (newState && newState.gameStarted && newState.turnStartTime) ageOf(newState.turnStartTime);
+                if (newState && newState.gameStarted && newState.turnStartTime) {
+                    ageOf(newState.turnStartTime);
+                    const c = newState.roundClock;
+                    if (c && c.round === newState.roundId) ageOf(`${c.round}|${c.left}`, 'roundLeft');
+                }
                 // Every state seen (also while culled, or between ticks): the host's sitting-out time starts
                 // again once the host has sat down or the host has changed (see hostFor).
                 if (this._hostOut && newState && (String(newState.currentHostUid) !== String(this._hostOut.uid) ||
@@ -867,9 +872,25 @@
             };
         }
 
+        // Milliseconds left in the round. Counted on this device's clock from when it first saw the round, and
+        // never more than the host last saved (roundClock, counted from when this device first saw that), so a
+        // new host or someone who arrived mid-round goes on with the time that is left, not a fresh timer.
+        roundTimeLeft(state) {
+            let left = TURN_DURATION - ageOf(state.turnStartTime);
+            const c = state.roundClock;
+            if (c && c.round === state.roundId && Number.isFinite(c.left)) left = Math.min(left, c.left - ageOf(`${c.round}|${c.left}`, 'roundLeft'));
+            return left;
+        }
+
         updateState(patch) {
             if (!this.gameState) return;
             Object.assign(this.gameState, patch);
+            // The host saves the time left with every write in a round (see roundTimeLeft).
+            if (this.gameState.gameStarted && this.isSavedHost() && this.gameState.roundId) {
+                const left = Math.max(0, Math.round(this.roundTimeLeft(this.gameState)));
+                this.gameState.roundClock = { round: this.gameState.roundId, left };
+                ageOf(`${this.gameState.roundId}|${left}`, 'roundLeft');
+            }
 
             // If a sound was triggered during logic, sync it
             if (this.gameState._triggerSound) {
@@ -992,29 +1013,41 @@
             const saved = this.savedTable();
             const table = saved ? saved.tableId : undefined;
             const me = this.gameState && this.gameState.players[uid];
-            if (HAND_ACTIONS.includes(type) && me) data = { ...data, hand: me.activeHandIndex || 1 };
+            if (HAND_ACTIONS.includes(type) && me) data = { ...data, hand: me.activeHandIndex || 1, rev: me.handRev || 0 };
             // Moves in a round name the round, so one pressed just as a round ended can't land in the next.
             const round = ROUND_ACTIONS.includes(type) && this.gameState ? this.gameState.roundId : undefined;
-            this._myActions = [...this._myActions, { id, type, data, table, round }];
-            await scene.SetPublicSpaceProps({ [key]: JSON.stringify({ kind: ACTION_KIND, actions: this._myActions }) });
+            const action = { id, type, data, table, round };
+            this._myActions = [...this._myActions, action];
+            try {
+                await scene.SetPublicSpaceProps({ [key]: JSON.stringify({ kind: ACTION_KIND, actions: this._myActions }) });
+            } catch (e) {
+                // Not sent: take it back so it doesn't hold a place, and say so.
+                this._myActions = this._myActions.filter(a => a !== action);
+                this.log("Sending a move failed:", e);
+                if (this.ui && this.ui.statusLabel) {
+                    this.ui.statusLabel.text = "That didn't go through. Try again";
+                    this.ui.statusLabel.SetStyles({ display: 'flex', color: '#ffcc00' });
+                }
+            }
         }
 
         // Host: applies every player's requests that haven't been applied yet. True if any were.
         applyPlayerActions(state) {
             if (!scene || !scene.spaceState || !state.tableId) return false;
             const prefix = `${this.stateKey}_act_`;
-            if (!state.seenActions) state.seenActions = {};
+            if (!state.seenActions || typeof state.seenActions !== 'object' || Array.isArray(state.seenActions)) state.seenActions = {};
             let changed = false;
             for (const [key, raw] of Object.entries(scene.spaceState.public || {})) {
                 if (!key.startsWith(prefix) || !raw) continue;
                 const uid = key.slice(prefix.length);
+                if (!uid || uid in Object.prototype) continue; // not a player id (e.g. "__proto__")
                 let list;
                 try {
                     const saved = JSON.parse(raw);
                     if (!saved || saved.kind !== ACTION_KIND || !Array.isArray(saved.actions)) continue;
                     list = saved.actions;
                 } catch (e) { continue; }
-                const seen = state.seenActions[uid] || [];
+                const seen = Array.isArray(state.seenActions[uid]) ? state.seenActions[uid] : [];
                 for (const a of list) {
                     if (!a || seen.includes(a.id)) continue;
                     seen.push(a.id);
@@ -1023,7 +1056,9 @@
                     const staleRound = ROUND_ACTIONS.includes(a.type) && a.round !== undefined && a.round !== state.roundId;
                     // A move for the other hand of a split (the first one finished meanwhile) is dropped too.
                     const p = state.players[uid];
-                    const staleHand = HAND_ACTIONS.includes(a.type) && p && a.data && a.data.hand !== undefined && a.data.hand !== (p.activeHandIndex || 1);
+                    // So is one pressed before a split was applied (the hands it was for have been dealt again).
+                    const staleHand = HAND_ACTIONS.includes(a.type) && p && a.data && ((a.data.hand !== undefined && a.data.hand !== (p.activeHandIndex || 1)) ||
+                        (a.data.rev !== undefined && a.data.rev !== (p.handRev || 0)));
                     if ((!a.table || a.table === state.tableId) && !staleRound && !staleHand) this.handleAction(state, uid, a.type, a.data || {});
                     changed = true;
                 }
@@ -1085,6 +1120,9 @@
                 if (!state.gameStarted) this.seatQueue(state); // anyone still waiting plays this round
                 if (!state.gameStarted && Object.keys(state.players).length >= MIN_PLAYERS) {
                     state.winnerSummary = "";
+                    // The shoe carries on from the last round; shuffling what is left keeps the cards' order,
+                    // which everyone can read in the saved state, from telling the next deal before bets are set.
+                    if (state.deck && state.deck.length) this.shuffle(state.deck);
                     state.dealerHand = [this.drawCard(state), this.drawCard(state)];
                     for (const pid in state.players) {
                         const p = state.players[pid];
@@ -1109,6 +1147,7 @@
                     state.roundId = Math.random().toString(36).slice(2, 10);
                     state.currentPlayerId = null; // everyone plays at once
                     state.turnStartTime = Date.now(); // the round's timer
+                    state.roundClock = null; // time left, as the host last saved it (see roundTimeLeft)
                     this.playSound(state, "start");
                     // The dealer checks for blackjack first: if they have one, the round is settled at
                     // once (nobody can double or split into it). A player dealt a blackjack has nothing
@@ -1193,6 +1232,7 @@
                         player.actedThisRound = true;
                         player.idleRounds = 0;
                         player.chips -= player.bet;
+                        player.handRev = (player.handRev || 0) + 1; // moves pressed before this split are dropped
                         player.splitHand = [player.hand.pop()];
                         player.hand.push(this.drawCard(state));
                         player.splitHand.push(this.drawCard(state));
@@ -1457,7 +1497,7 @@
                 if (this.applyPlayerActions(this.gameState)) changed = true;
                 if (this.driveAI(this.gameState)) changed = true;
 
-                if (this.gameState.gameStarted && ageOf(this.gameState.turnStartTime) > TURN_DURATION) {
+                if (this.gameState.gameStarted && this.roundTimeLeft(this.gameState) <= 0) {
                     // Out of time: anyone still playing stands. Someone who let the clock run out
                     // twice in a row without touching their hand is taken off the table (they can join again).
                     for (const [uid, p] of Object.entries(this.gameState.players)) {
@@ -1509,7 +1549,7 @@
                 const isMyTurn = this.gameState.gameStarted && player.status === 'playing'; // still playing this round
 
                 if (isMyTurn && this.gameState.turnStartTime && this.gameState.gameStarted) {
-                    const timeLeft = Math.max(0, Math.ceil((TURN_DURATION - ageOf(this.gameState.turnStartTime)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil(this.roundTimeLeft(this.gameState) / 1000));
                     slice.timerText.text = `(${timeLeft}s)`;
                 } else {
                     slice.timerText.text = "";
@@ -1542,7 +1582,7 @@
 
                 this.ui.statusLabel.text = `Players: ${numPlayers}/${MAX_PLAYERS}`;
                 this.ui.statusLabel.SetStyles({ display: 'flex', color: numPlayers >= MIN_PLAYERS ? '#4CAF50' : '#ffcc00' });
-                this.ui.startBtn.SetStyles({ display: (this.isHost() && numPlayers >= MIN_PLAYERS) ? 'flex' : 'none' });
+                this.ui.startBtn.SetStyles({ display: (this.isSavedHost() && numPlayers >= MIN_PLAYERS) ? 'flex' : 'none' });
             } else {
                 if (this.ui.settingsRow) this.ui.settingsRow.SetStyles({ display: 'none' });
                 if (this.ui.creditLabel) this.ui.creditLabel.SetStyles({ display: 'none' });
@@ -1573,7 +1613,7 @@
             const takesAISeat = !hasRoom && numAI > 0; // a full table with an AI: joining takes its seat now
             this.ui.joinBtn.text = this.gameState.gameStarted && !takesAISeat ? "JOIN NEXT ROUND" : "JOIN";
             this.ui.joinBtn.SetStyles({ display: (!isPlayer && !isQueued && (hasRoom || takesAISeat)) ? 'flex' : 'none' });
-            const hostBetween = this.isHost() && !this.gameState.gameStarted;
+            const hostBetween = this.isSavedHost() && !this.gameState.gameStarted; // START and AI requests are applied only for the saved host
             this.ui.addAIBtn.SetStyles({ display: hostBetween && hasRoom ? 'flex' : 'none' });
             this.ui.removeAIBtn.SetStyles({ display: hostBetween && numAI > 0 ? 'flex' : 'none' });
             this.ui.aiLevelBtn.text = this.gameState.aiLevel === 'easy' ? "AI: EASY" : "AI: HARD";
