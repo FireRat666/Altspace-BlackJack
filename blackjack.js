@@ -837,6 +837,7 @@
                 this.log("Sync error:", e, "Raw value:", raw);
                 // If it fails to parse, initialize with default to recover
                 if (!this.gameState) {
+                    if (this._initialHostSince === undefined) this._initialHostSince = null;
                     this.gameState = this.getDefaultState();
                     this.playersInitiallyLoaded = {}; // Clear if state is reset
                     this.updateUI();
@@ -975,6 +976,17 @@
                 } catch (e) { this._myActions = []; }
             }
             if (!Array.isArray(this._myActions)) this._myActions = [];
+            // Requests the host has applied can go; the rest stay until it has.
+            const applied = (this.gameState && this.gameState.seenActions && this.gameState.seenActions[uid]) || [];
+            this._myActions = this._myActions.filter(a => a && !applied.includes(a.id));
+            if (this._myActions.length >= ACTION_KEEP) {
+                this.log("Earlier moves are still waiting for the host; this one was not sent.");
+                if (this.ui && this.ui.statusLabel) {
+                    this.ui.statusLabel.text = "Your earlier moves are still on their way to the host...";
+                    this.ui.statusLabel.SetStyles({ display: 'flex', color: '#ffcc00' });
+                }
+                return;
+            }
             const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
             // The table this request is for: only once the host has saved one (before that, any table).
             const saved = this.savedTable();
@@ -983,7 +995,7 @@
             if (HAND_ACTIONS.includes(type) && me) data = { ...data, hand: me.activeHandIndex || 1 };
             // Moves in a round name the round, so one pressed just as a round ended can't land in the next.
             const round = ROUND_ACTIONS.includes(type) && this.gameState ? this.gameState.roundId : undefined;
-            this._myActions = [...this._myActions, { id, type, data, table, round }].slice(-ACTION_KEEP);
+            this._myActions = [...this._myActions, { id, type, data, table, round }];
             await scene.SetPublicSpaceProps({ [key]: JSON.stringify({ kind: ACTION_KIND, actions: this._myActions }) });
         }
 
@@ -1069,10 +1081,10 @@
                     this.playSound(state, "chips");
                 }
             } else if (type === "start") {
+                if (senderUid !== state.currentHostUid) return; // only the host deals
                 if (!state.gameStarted) this.seatQueue(state); // anyone still waiting plays this round
                 if (!state.gameStarted && Object.keys(state.players).length >= MIN_PLAYERS) {
                     state.winnerSummary = "";
-                    state.deck = this.createDeck();
                     state.dealerHand = [this.drawCard(state), this.drawCard(state)];
                     for (const pid in state.players) {
                         const p = state.players[pid];
@@ -1245,8 +1257,10 @@
             const dealerVal = this.calculateHandValue(state.dealerHand);
             const dealerBJ = this.isBlackjack(state.dealerHand);
             const winners = [];
+            const results = [];
 
             // A blackjack (two-card 21) beats any other 21, and loses to nothing but a dealer blackjack.
+            // A 21 on a split hand is a plain 21, not a blackjack: it pays 1:1 (standard rules).
             const evaluateHand = (handVal, dealerV, isBlackjack) => {
                 if (handVal > 21) return 'BUST';
                 if (isBlackjack && dealerBJ) return 'PUSH';
@@ -1282,12 +1296,14 @@
                 };
                 
                 processPayout(p.result, p.doubled);
+                results.push(p.result);
 
                 // Evaluate Split Hand
                 if (p.splitHand) {
                     const splitVal = this.calculateHandValue(p.splitHand);
                     p.splitResult = evaluateHand(splitVal, dealerVal, false);
                     processPayout(p.splitResult, p.splitDoubled);
+                    results.push(p.splitResult);
                 }
 
                 if (totalChipsWon > 0) {
@@ -1303,6 +1319,8 @@
             if (winners.length > 0) {
                 state.winnerSummary = "WINNERS: " + winners.join(", ");
                 this.playSound(state, "win");
+            } else if (results.length && results.every(r => r === 'PUSH')) {
+                state.winnerSummary = "PUSH";
             } else if (dealerVal <= 21) {
                 state.winnerSummary = `DEALER WINS (${dealerVal})`;
                 this.playSound(state, "lose");
