@@ -8,7 +8,7 @@ To try it, open <https://blackjack.firer.at> in Altspace or Banter.
 
 ## Features
 
-- Hit, stand, double down and split
+- Hit, stand, double down and split (a 21 on a split hand is a plain 21, paid 1:1, not a blackjack)
 - Chips and bets per player
 - Disconnect handling
 - If the host leaves, another player takes over as host after a few seconds, so timers and turns keep going
