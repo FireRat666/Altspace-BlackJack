@@ -10,7 +10,7 @@
     const DOMAIN = "https://blackjack.firer.at/";
     // --- How moves reach the table ---
     // Everyone plays their hand at the same time. Each player writes what they want to do (join,
-    // bet, hit, stand...) only to their own space key, `<instance>_act_<uid>`, as a short list of
+    // bet, hit, stand...) only to their own space key, `<instance>_act_<uid>` (see actPrefix), as a short list of
     // numbered requests. Only the host writes the table itself: it reads every player's key, applies
     // requests it hasn't applied yet (their ids are kept in the table, so a new host carries on), and
     // saves the table. Nobody else's write can wipe out yours, however many press at once.
@@ -145,8 +145,8 @@
     // event gets a fresh age even if its timestamp matches an earlier one.
     function ageOf(ts, event = '') {
         const key = `${event}|${ts}`;
-        if (!firstSeen.has(key)) firstSeen.set(key, Date.now());
-        return Date.now() - firstSeen.get(key);
+        if (!firstSeen.has(key)) firstSeen.set(key, steadyNow());
+        return steadyNow() - firstSeen.get(key);
     }
 
     // --- Shared internet time ---
@@ -161,10 +161,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime2) return w.__firerNetTime2;
+        if (w.__firerNetTime3) return w.__firerNetTime3;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
-        const clock = { synced: false, source: 'device', base: null, offset: 0 };
-        w.__firerNetTime2 = clock;
+        const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
+        const listeners = new Set();
+        clock.onChange = fn => { listeners.add(fn); };
+        const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
+        w.__firerNetTime3 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -208,18 +211,28 @@
             console.warn("No internet time: using this device's clock");
             return false;
         };
-        clock.ready = calibrate();
-        let checking = false;
+        let checking = true; // one lookup at a time, the first one included
+        let failures = 0, nextTry = 0;
+        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
+        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
         setInterval(async () => {
-            if (!clock.synced || checking) return;
-            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-            if (Math.abs(drift) < 2000) return;
+            if (checking) return;
+            if (clock.synced) {
+                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+                if (Math.abs(drift) < 2000) return;
+            } else if (mono() < nextTry) return;
             checking = true;
-            clock.synced = false; // until it answers again, everything is timed as without internet time
-            try { await calibrate(); } finally { checking = false; }
+            const was = clock.synced;
+            try {
+                if (await calibrate()) failures = 0;
+                else { clock.synced = false; failed(); } // the old answer is dropped only now
+            } finally { checking = false; }
+            if (was || clock.synced) changed();
         }, 60000);
         return clock;
     })();
+    // This device's steady clock (ms), for timing things locally: changing the device's clock doesn't move it.
+    const steadyNow = () => NET_TIME.mono();
     const netNow = () => Math.round(NET_TIME.now());
 
     // A time saved in the game state is internet time only if a copy of it is saved beside it under the same
@@ -245,8 +258,8 @@
     // when this device first saw it (ageOf).
     function savedAge(obj, key, event = '') {
         const t = obj ? obj[key] : 0;
-        if (netSaved(obj, key)) return Math.max(0, netNow() - t);
-        return ageOf(t, event);
+        const local = ageOf(t, event); // always started, so losing internet time later carries on from here
+        return netSaved(obj, key) ? Math.max(0, netNow() - t) : local;
     }
 
     // --- Host ---
@@ -272,7 +285,7 @@
         const users = scene.users || {};
         const state = game.gameState;
         const host = state && state.currentHostUid;
-        const now = Date.now();
+        const now = steadyNow(); // local timers only (never compared with saved times)
         const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
@@ -420,7 +433,7 @@
             this.sync();
 
             setInterval(() => this.tick(), 1000);
-            this.readyTime = Date.now();
+            this.readyTime = steadyNow();
             distanceSwitch(this);
         }
 
@@ -888,12 +901,13 @@
         // as there is nothing else to go by. States saved before hostSince existed fall back to when this
         // client saw the host.
         hostChangeAge(state, host) {
-            if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
+            if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? steadyNow() - this._hostWatch.since : Infinity;
             const seen = savedAge(state, 'hostSince', `host:${host}`);
             // Saved as internet time: every device counts the same age, so it needs no fallback.
             if (netSaved(state, 'hostSince')) return seen;
             // The same tenure as at load: the same host and the same hostSince.
-            return `${host}|${state.hostSince}` === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // (not a time saved as internet time while this device has none: this device's clock can't read it)
+            return `${host}|${state.hostSince}` === this._initialHostSince && state.hostSinceNet !== state.hostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
         isHost() {
@@ -1015,7 +1029,7 @@
                 this.sync();
             }
             // A player's request: the host applies it straight away rather than on the next tick.
-            const prefix = `${this.stateKey}_act_`;
+            const prefix = this.actPrefix();
             // Only the saved host applies requests: an elected host takes over in tick(), in the same write.
             if (this.gameState && this.isSavedHost() && e.detail.changes.some(c => String(c.property).startsWith(prefix))) {
                 if (this.applyPlayerActions(this.gameState)) this.updateState({});
@@ -1086,8 +1100,18 @@
 
         // --- Actions ---
 
+        // The start of every player's request key. Space keys are kept short (at most 64 characters, uid included):
+        // a long instance name is shortened to a hash of it, the same on every device.
+        actPrefix() {
+            const p = `${this.stateKey}_act_`;
+            if (p.length <= 24) return p;
+            let h = 2166136261;
+            for (let i = 0; i < this.stateKey.length; i++) { h ^= this.stateKey.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+            return `bj${h.toString(36)}_act_`;
+        }
+
         actionKey(uid) {
-            return `${this.stateKey}_act_${uid}`;
+            return `${this.actPrefix()}${uid}`;
         }
 
         // Puts a request in our own key for the host to apply (see the note at the top).
@@ -1140,7 +1164,7 @@
         // Host: applies every player's requests that haven't been applied yet. True if any were.
         applyPlayerActions(state) {
             if (!scene || !scene.spaceState || !state.tableId) return false;
-            const prefix = `${this.stateKey}_act_`;
+            const prefix = this.actPrefix();
             if (!state.seenActions || typeof state.seenActions !== 'object' || Array.isArray(state.seenActions)) state.seenActions = {};
             let changed = false;
             for (const [key, raw] of Object.entries(scene.spaceState.public || {})) {
