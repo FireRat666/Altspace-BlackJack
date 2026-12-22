@@ -913,19 +913,17 @@
             return false;
         }
 
-        // How long ago the host changed. Players' clocks can disagree, so it is counted on this device's
-        // clock from when this device saw the change (hostFor notes it every tick). Only the host change
-        // that was already there when this device loaded (a reload) uses hostSince, the writer's clock,
-        // as there is nothing else to go by. States saved before hostSince existed fall back to when this
-        // client saw the host.
+        // How long ago the host changed: by internet time when hostSince was saved as one, else on this device's
+        // clock from when this device saw the change (hostFor notes it every tick), as players' clocks can
+        // disagree. States saved before hostSince existed fall back to when this client saw the host.
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? steadyNow() - this._hostWatch.since : Infinity;
             const seen = savedAge(state, 'hostSince', `host:${host}`);
             // Saved as internet time: every device counts the same age, so it needs no fallback.
             if (netSaved(state, 'hostSince')) return seen;
-            // The same tenure as at load: the same host and the same hostSince.
-            // (not a time saved as internet time while this device has none: this device's clock can't read it)
-            return `${host}|${state.hostSince}` === this._initialHostSince && state.hostSinceNet !== state.hostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // Else from when this device first saw it (on the steady clock), also for the tenure already there when
+            // this device loaded: the writer's clock can't be compared with this one.
+            return seen;
         }
 
         isHost() {
@@ -1198,6 +1196,7 @@
                 const seen = Array.isArray(state.seenActions[uid]) ? state.seenActions[uid] : [];
                 for (const a of list) {
                     if (!a || seen.includes(a.id)) continue;
+                    if (typeof a.type !== 'string') continue; // not a request (only this entry is skipped)
                     seen.push(a.id);
                     // Requests made at an earlier table (before the state was cleared) are ignored.
                     // A move made for another round (one that has ended) is dropped too.
@@ -1403,12 +1402,18 @@
 
         // A person takes over an AI's seat: its place, and its hand if a round is on.
         takeAISeat(state, aiId, uid) {
+            // Not for someone who has left the space meanwhile (the AI would be gone for nobody).
+            if (!scene.users[uid] && !(scene.localUser && String(scene.localUser.uid) === String(uid))) return false;
             const ai = state.players[aiId];
             delete state.players[aiId];
             // Keeps the AI's hand and bet; the person's own time-out count starts afresh.
-            state.players[uid] = { ...ai, uid, name: scene.users[uid]?.name || "Player", trophies: 0, connected: true, disconnectTime: 0, actedThisRound: false, idleRounds: 0 };
+            // A new hand revision: a move this person pressed for a seat they had before (e.g. through another
+            // copy of the game, before leaving it) isn't taken for this hand.
+            const handRev = (ai.handRev || 0) + 1 + 10 * Math.floor(Math.random() * 1e6);
+            state.players[uid] = { ...ai, uid, name: scene.users[uid]?.name || "Player", trophies: 0, connected: true, disconnectTime: 0, actedThisRound: false, idleRounds: 0, handRev };
             delete state.players[uid].ai;
             this.playSound(state, "join");
+            return true;
         }
 
         // After a round, everyone in the queue who is still in the space sits down.
