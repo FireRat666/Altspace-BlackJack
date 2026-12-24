@@ -15,6 +15,7 @@
     // requests it hasn't applied yet (their ids are kept in the table, so a new host carries on), and
     // saves the table. Nobody else's write can wipe out yours, however many press at once.
     const ACTION_KEEP = 8; // requests kept in a player's key
+    const ACTION_FORGET_MS = 60000; // how long a player must be gone before the host empties their key
     // A player's key holds { kind: ACTION_KIND, actions: [...] }. Only keys with that kind are read as
     // requests, so another table's state whose name happens to start with our prefix is never mistaken for one.
     const ACTION_KIND = 'bj-actions';
@@ -1036,6 +1037,10 @@
                 // again once the host has sat down or the host has changed (see hostFor).
                 if (this._hostOut && newState && (String(newState.currentHostUid) !== String(this._hostOut.uid) ||
                     (newState.players && newState.players[newState.currentHostUid]))) this._hostOut = null;
+                // Our own requests the host has applied are finished with: the saved table doesn't list them for
+                // ever (see applyPlayerActions), so drop them now and never send them again.
+                const applied = newState && newState.seenActions && newState.seenActions[scene.localUser?.uid];
+                if (Array.isArray(applied) && Array.isArray(this._myActions)) this._myActions = this._myActions.filter(a => a && !applied.includes(a.id));
                 if (JSON.stringify(this.gameState) !== JSON.stringify(newState)) {
                     const hadState = !!this.gameState;
                     const oldSound = this.gameState ? this.gameState.lastSound : null;
@@ -1269,6 +1274,7 @@
             const prefix = this.actPrefix();
             if (!state.seenActions || typeof state.seenActions !== 'object' || Array.isArray(state.seenActions)) state.seenActions = {};
             let changed = false;
+            const listed = new Map(); // per player, the ids still in their key
             for (const [key, raw] of Object.entries(scene.spaceState.public || {})) {
                 if (!key.startsWith(prefix) || !raw) continue;
                 const uid = key.slice(prefix.length);
@@ -1296,8 +1302,46 @@
                     changed = true;
                 }
                 state.seenActions[uid] = seen.slice(-ACTION_KEEP * 2);
+                listed.set(uid, list.map(a => a && a.id));
+            }
+            // The table is one saved value of at most 16 KB, so it can't remember everyone who ever played. For
+            // anyone not at the table, only the requests still in their key need remembering (the rest can't come
+            // back), and nothing once their key is empty (see forgetGonePlayers).
+            for (const uid of Object.keys(state.seenActions)) {
+                if (state.players[uid]) continue;
+                const ids = listed.get(uid) || [];
+                const seen = Array.isArray(state.seenActions[uid]) ? state.seenActions[uid].filter(id => ids.includes(id)) : [];
+                if (seen.length) state.seenActions[uid] = seen;
+                else delete state.seenActions[uid];
             }
             return changed;
+        }
+
+        // Host: empties the request keys of players who left the space a while ago. Every request in them has been
+        // applied, and once a key is empty the table can forget its player.
+        forgetGonePlayers(state) {
+            if (!this._goneSince) this._goneSince = new Map();
+            const patch = {};
+            for (const [uid, ids] of Object.entries(state.seenActions || {})) {
+                if (scene.users[uid] || uid === scene.localUser.uid || state.players[uid] || (state.queue || []).some(q => q.uid === uid)) {
+                    this._goneSince.delete(uid);
+                    continue;
+                }
+                if (!this._goneSince.has(uid)) this._goneSince.set(uid, steadyNow());
+                if (steadyNow() - this._goneSince.get(uid) < ACTION_FORGET_MS) continue;
+                this._goneSince.delete(uid); // tried again after another wait if the key isn't emptied
+                const key = this.actionKey(uid);
+                try {
+                    // Not if it holds a request that hasn't been applied (they are just coming back).
+                    const saved = JSON.parse((scene.spaceState.public || {})[key] || '{}');
+                    if (Array.isArray(saved.actions) && saved.actions.every(a => !a || ids.includes(a.id))) patch[key] = JSON.stringify({ kind: ACTION_KIND, actions: [] });
+                } catch (e) { /* not a request list */ }
+            }
+            if (!Object.keys(patch).length) return;
+            try {
+                const saving = scene.SetPublicSpaceProps(patch);
+                if (saving && typeof saving.catch === 'function') saving.catch(e => this.log("Emptying old request keys failed", e));
+            } catch (e) { this.log("Emptying old request keys failed", e); }
         }
 
         handleAction(state, senderUid, type, data) {
@@ -1742,6 +1786,7 @@
                     changed = true;
                 }
                 if (this.applyPlayerActions(this.gameState)) changed = true;
+                this.forgetGonePlayers(this.gameState);
                 if (this.driveAI(this.gameState)) changed = true;
 
                 if (this.gameState.gameStarted && this.roundTimeLeft(this.gameState) <= 0) {
