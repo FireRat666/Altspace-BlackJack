@@ -421,6 +421,11 @@
         return seated[0] || Object.keys(users).sort()[0] || null;
     }
 
+    // A player's name as shown: without rich-text tags or line breaks, which upset the panels.
+    const cleanName = n => String(n === undefined || n === null ? '' : n).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim() || 'Player';
+    const START_CHIPS = 1000; // also what a player who has lost everything gets at the next deal
+    const MIN_BET = 10;
+
     class BlackjackGame {
         constructor() {
             this.gameState = null;
@@ -460,6 +465,15 @@
             if (this.params.debug) console.log("[Blackjack]", ...args);
         }
 
+        // A sound saved in the table. The host plays its own at once, before the room echoes it back.
+        playSoundOnce(sound) {
+            this._playedSounds = this._playedSounds || [];
+            const id = `${sound.file}|${sound.ts}`;
+            if (this._playedSounds.includes(id)) return;
+            this._playedSounds = [...this._playedSounds.slice(-19), id];
+            this.playLocalSound(sound.file);
+        }
+
         // Sound files in Assets/sfx (made by sound-tools/make_sounds.py)
         playLocalSound(soundFile) {
             if (this.isMuted || !soundFile) return;
@@ -497,7 +511,7 @@
         }
 
         parseVector3(str) {
-            const parts = str.split(" ").map(parseFloat);
+            const parts = str.trim().split(/[\s,]+/).map(parseFloat);
             return new BS.Vector3(parts[0] || 0, parts[1] || 0, parts[2] || 0);
         }
 
@@ -634,17 +648,59 @@
             timerText.text = "";
             timerText.SetStyles({ backgroundColor: 'rgba(0, 0, 0, 0)', color: 'rgba(255, 51, 51, 1)', fontSize: '20px', fontWeight: 'bold' });
 
-            // Hand UI (Player specific)
+            return {
+                root: sliceRoot, wedgeMat,
+                statusObj, sRoot, nameText, timerText,
+                handReady: false, handParts: null, handBusy: null // (see showHandPanel)
+            };
+        }
+
+        // Only its own player sees a hand panel, so it exists only at the local player's seat: it is
+        // built when they sit down there and deleted when they leave it.
+        showHandPanel(slice, index, wanted) {
+            if (slice.handBusy || slice.handReady === wanted || Date.now() < (slice.handRetryAt || 0)) return;
+            slice.handBusy = (async () => {
+                let done = false;
+                try {
+                    if (wanted) {
+                        Object.assign(slice, await this.buildHand(slice));
+                        slice.handReady = true;
+                    } else await this.deleteHand(slice);
+                    done = true;
+                } catch (err) {
+                    console.warn("[Blackjack] The hand panel could not be built or deleted:", err);
+                    slice.handRetryAt = Date.now() + 5000;
+                    await this.deleteHand(slice).catch(() => { });
+                }
+                slice.handBusy = null;
+                if (done && this.ui.slices[index] === slice) this.updateUI();
+            })();
+        }
+
+        async deleteHand(slice) {
+            const parts = slice.handParts;
+            slice.handReady = false;
+            slice.handParts = slice.hRoot = null;
+            if (!parts) return;
+            // The elements first: deleting only the object would leave them in the page's list.
+            try { if (parts.hRoot) parts.hRoot.Destroy(); } catch (err) { console.warn(err); }
+            await new Promise(r => setTimeout(r, 60));
+            destroyTree(parts.handObj);
+        }
+
+        async buildHand(slice) {
             const handObj = await new BS.GameObject({
                 name: "Blackjack_HandUI",
-                parent: sliceRoot,
+                parent: slice.root,
                 localPosition: new BS.Vector3(0, 1.25, 1.55),
                 localEulerAngles: new BS.Vector3(60, 180, 0),
                 localScale: new BS.Vector3(0.08, 0.08, 0.08)
             }).Async();
 
+            slice.handParts = { handObj }; // so a half-built hand can be deleted too
             const hPanel = await handObj.AddComponent(new BS.BanterUI(new BS.Vector2(1000, 370), false)); // Fits 5 cards horizontally
             const hRoot = hPanel.CreateVisualElement();
+            slice.handParts.hRoot = hRoot;
             await hRoot.Async();
             hRoot.SetStyles({
                 backgroundColor: 'rgba(25, 25, 25, 0.93)',
@@ -752,8 +808,6 @@
             await createBetBtn(bettingRow, "+50", "#1b5e20", () => this.sendAction("adjust-bet", { amount: 50 }));
 
             return {
-                root: sliceRoot, wedgeMat,
-                statusObj, sRoot, nameText, timerText,
                 handObj, hRoot, cardsContainer, hitBtn, standBtn, doubleBtn, splitBtn, hPanel,
                 controlsRow, bettingRow, betLabel
             };
@@ -840,16 +894,23 @@
                 await toggle.Async();
                 await scene.WaitForEndOfFrame();
                 toggle.SetProperty('value', initialValue ? 'true' : 'false');
+                toggle._shown = !!initialValue; // what it shows now (see showToggle)
                 toggle.On('change', async (e) => {
                     // Only the saved host changes the rules (checked again after the wait: the host may have changed).
                     if (this.isSavedHost()) {
                         let val = e.detail?.value;
                         if (val === undefined) val = await toggle.GetProperty('value');
+                        val = String(val).toLowerCase(); // 'true' or 'false'
+                        toggle._shown = val === 'true';
                         if (this.isSavedHost() && this.gameState && this.gameState.advancedSettings &&
                             (this.gameState.advancedSettings[key] !== false) !== (val === 'true')) { // (not when it was only shown again)
                             const patch = { advancedSettings: { ...this.gameState.advancedSettings, [key]: val === 'true' } };
                             this.updateState(patch);
                         }
+                    } else {
+                        // Not theirs to change: put back what the table has.
+                        toggle._shown = null;
+                        this.showToggles();
                     }
                 });
                 return toggle;
@@ -942,6 +1003,16 @@
             this.ui.centralPanel = { obj: centralObj, panel, rootEl };
         }
 
+        // The rule switches show the table's rules, also after the host changes them.
+        showToggles() {
+            const rules = (this.gameState && this.gameState.advancedSettings) || {};
+            for (const [toggle, on] of [[this.ui.doubleToggle, rules.doubleDown !== false], [this.ui.splitToggle, rules.split !== false]]) {
+                if (!toggle || toggle._shown === on) continue;
+                toggle._shown = on;
+                toggle.SetProperty('value', on ? 'true' : 'false');
+            }
+        }
+
         // --- State Management ---
 
         // CLAIM HOST: the space owner and admins can always claim. Anyone else can claim when the host
@@ -1023,6 +1094,7 @@
             const raw = scene.spaceState.public[this.stateKey];
             try {
                 const newState = raw ? JSON.parse(raw) : this.getDefaultState();
+                for (const p of [...Object.values(newState.players || {}), ...(newState.queue || [])]) if (p) p.name = cleanName(p.name);
                 // The host tenure in the first state this device reads (none, if it has no host): only that
                 // one predates this device, so only it may use the writer's clock (see hostChangeAge).
                 if (this._initialHostSince === undefined) this._initialHostSince = (newState && newState.currentHostUid && newState.hostSince) ? `${newState.currentHostUid}|${newState.hostSince}` : null;
@@ -1042,15 +1114,17 @@
                 const applied = newState && newState.seenActions && newState.seenActions[scene.localUser?.uid];
                 if (Array.isArray(applied) && Array.isArray(this._myActions)) this._myActions = this._myActions.filter(a => a && !applied.includes(a.id));
                 if (JSON.stringify(this.gameState) !== JSON.stringify(newState)) {
-                    const hadState = !!this.gameState;
+                    // The first table read soon after loading holds a sound from before we arrived.
+                    const hadState = this._sawTable || (this.readyTime && steadyNow() - this.readyTime > 5000);
                     const oldSound = this.gameState ? this.gameState.lastSound : null;
                     this.gameState = newState;
                     
                     if (this.gameState.lastSound && (!oldSound || this.gameState.lastSound.ts !== oldSound.ts)) {
                         if (hadState) { // not sounds from before we arrived
-                            this.playLocalSound(this.gameState.lastSound.file);
+                            this.playSoundOnce(this.gameState.lastSound);
                         }
                     }
+                    if (raw) this._sawTable = true;
 
                     // Populate playersInitiallyLoaded only once upon first valid state sync
                     if (Object.keys(this.playersInitiallyLoaded).length === 0) {
@@ -1120,7 +1194,7 @@
                 this.gameState.lastSound = { file: this.gameState._triggerSound, ts: Date.now() };
                 delete this.gameState._triggerSound;
                 // Our own echo matches what we already hold, so sync won't play it: play it here, once.
-                this.playLocalSound(this.gameState.lastSound.file);
+                this.playSoundOnce(this.gameState.lastSound);
             }
 
             this._unsaved = false;
@@ -1356,16 +1430,16 @@
                         // A round is being played: wait in the queue and sit down when it ends.
                         const aiSeat = Object.keys(state.players).find(isAIId);
                         if (Object.keys(state.players).length + state.queue.length < MAX_PLAYERS) {
-                            state.queue.push({ uid: senderUid, name: scene.users[senderUid]?.name || "Player" });
+                            state.queue.push({ uid: senderUid, name: cleanName(scene.users[senderUid]?.name) });
                             this.playSound(state, "join");
                         } else if (aiSeat) {
-                            this.takeAISeat(state, aiSeat, senderUid);
+                            this.joinAtAISeat(state, aiSeat, senderUid);
                         }
                     } else if (this.seatPlayer(state, senderUid)) {
                         this.playSound(state, "join");
                     } else {
                         const aiSeat = Object.keys(state.players).find(isAIId);
-                        if (aiSeat) this.takeAISeat(state, aiSeat, senderUid);
+                        if (aiSeat) this.joinAtAISeat(state, aiSeat, senderUid);
                     }
                 }
             } else if (type === "add-ai") {
@@ -1387,9 +1461,7 @@
             } else if (type === "adjust-bet" && player) {
                 // Only the bet buttons' steps.
                 if (!state.gameStarted && [-50, -10, 10, 50].includes(data.amount)) {
-                    player.bet += data.amount;
-                    if (player.bet < 10) player.bet = 10;
-                    if (player.bet > player.chips) player.bet = player.chips;
+                    player.bet = this.betFor(player, (player.bet || MIN_BET) + data.amount);
                     this.playSound(state, "chips");
                 }
             } else if (type === "start") {
@@ -1403,10 +1475,10 @@
                     state.dealerHand = [this.drawCard(state), this.drawCard(state)];
                     for (const pid in state.players) {
                         const p = state.players[pid];
-                        if (p.chips <= 0) p.chips = 1000;
+                        if (!(p.chips > 0)) p.chips = START_CHIPS;
                         if (isAIId(pid)) p.bet = [10, 20, 30, 50, 100][Math.floor(Math.random() * 5)];
                         delete p._aiStop; // the easy AI picks a new total to stop at each round
-                        if (p.bet > p.chips) p.bet = p.chips;
+                        p.bet = this.betFor(p, p.bet);
                         
                         p.chips -= p.bet;
                         
@@ -1522,11 +1594,27 @@
             return state;
         }
 
+        // The bet a player can make: at least MIN_BET, at most their chips. Someone with none left gets
+        // START_CHIPS at the next deal, so they bet from those.
+        betFor(player, bet) {
+            return Math.min(Math.max(MIN_BET, bet || 0), player.chips > 0 ? player.chips : START_CHIPS);
+        }
+
         // Gives a seat to a player. Returns false if the table is full.
         seatPlayer(state, uid, name) {
             if (state.players[uid] || Object.keys(state.players).length >= MAX_PLAYERS) return false;
             const pos = [0, 1, 2, 3, 4, 5, 6].find(p => !Object.values(state.players).some(pl => pl.position === p));
-            state.players[uid] = { uid, name: name || scene.users[uid]?.name || "Player", position: pos, hand: [], status: 'waiting', trophies: 0, connected: true, disconnectTime: 0, chips: 1000, bet: 10 };
+            state.players[uid] = { uid, name: cleanName(name || scene.users[uid]?.name), position: pos, hand: [], status: 'waiting', trophies: 0, connected: true, disconnectTime: 0, chips: START_CHIPS, bet: MIN_BET };
+            return true;
+        }
+
+        // The table is full and someone joins: whoever has been waiting in the queue longest gets the AI's
+        // seat, and the newcomer queues; with nobody waiting they get it themselves.
+        joinAtAISeat(state, aiId, uid) {
+            const waiting = (state.queue || []).find(q => scene.users[q.uid] && !state.players[q.uid]);
+            if (!waiting) return this.takeAISeat(state, aiId, uid);
+            if (!this.takeAISeat(state, aiId, waiting.uid)) return false;
+            state.queue = [...state.queue.filter(q => q !== waiting), { uid, name: cleanName(scene.users[uid]?.name) }];
             return true;
         }
 
@@ -1540,7 +1628,7 @@
             // A new hand revision: a move this person pressed for a seat they had before (e.g. through another
             // copy of the game, before leaving it) isn't taken for this hand.
             const handRev = (ai.handRev || 0) + 1 + 10 * Math.floor(Math.random() * 1e6);
-            state.players[uid] = { ...ai, uid, name: scene.users[uid]?.name || "Player", trophies: 0, connected: true, disconnectTime: 0, actedThisRound: false, idleRounds: 0, handRev };
+            state.players[uid] = { ...ai, uid, name: cleanName(scene.users[uid]?.name), trophies: 0, connected: true, disconnectTime: 0, actedThisRound: false, idleRounds: 0, handRev };
             delete state.players[uid].ai;
             this.playSound(state, "join");
             return true;
@@ -1610,7 +1698,7 @@
                     const betAmount = doubled ? p.bet * 2 : p.bet;
                     if (res === 'BLACKJACK') {
                         totalWins++;
-                        totalChipsWon += betAmount + (betAmount * 1.5); // 3:2
+                        totalChipsWon += betAmount + Math.ceil(betAmount * 1.5); // 3:2, rounded up to whole chips
                     } else if (res === 'WIN') {
                         totalWins += doubled ? 2 : 1;
                         totalChipsWon += betAmount * 2; // 1:1
@@ -1636,7 +1724,7 @@
 
                 if (totalWins > 0) {
                     p.trophies = (p.trophies || 0) + totalWins;
-                    const name = p.name || scene.users[pid]?.name || "Player";
+                    const name = cleanName(p.name || scene.users[pid]?.name);
                     winners.push(`${name} (+${totalChipsWon} 🪙)`);
                 }
             }
@@ -1823,6 +1911,12 @@
             }
 
             this.updateTimerDisplay();
+
+            // A new host needs a moment to mark the table as theirs: only a mismatch that lasts is an older script.
+            const old = this.olderHostRunning();
+            this._olderTicks = old ? (this._olderTicks || 0) + 1 : 0;
+            const show = this._olderTicks >= 4;
+            if (show !== !!this._olderHost) { this._olderHost = show; this.updateUI(); }
         }
 
         updateTimerDisplay() {
@@ -1856,6 +1950,16 @@
             if (this.culled) return;
             if (!this.gameState) return;
 
+            this.showToggles();
+            // Watchers see how the round ended for a while, then the credits again.
+            if (this.gameState.gameStarted) this._roundSeen = true;
+            else if (this._roundSeen) {
+                this._roundSeen = false;
+                this._resultUntil = steadyNow() + 10000;
+                setTimeout(() => this.updateUI(), 10100);
+            }
+            const showResult = steadyNow() < (this._resultUntil || 0) && this.gameState.dealerHand.length > 0;
+
             // Update Central Hub
             const isPlayer = !!this.gameState.players[scene.localUser.uid];
             const numPlayers = Object.keys(this.gameState.players).length;
@@ -1864,7 +1968,7 @@
 
             if (!this.gameState.gameStarted) {
                 if (this.ui.settingsRow) this.ui.settingsRow.SetStyles({ display: 'flex' });
-                if (this.ui.creditLabel) this.ui.creditLabel.SetStyles({ display: isPlayer ? 'none' : 'flex' });
+                if (this.ui.creditLabel) this.ui.creditLabel.SetStyles({ display: isPlayer || showResult ? 'none' : 'flex' });
                 if (this.gameState.winnerSummary) {
                     this.ui.winnerLabel.text = this.gameState.winnerSummary;
                     this.ui.winnerLabel.SetStyles({ display: 'flex' });
@@ -1889,13 +1993,12 @@
             }
 
             // Update Dealer UI (Now in Central Hub)
-            if (!this.gameState.gameStarted && !isPlayer) {
+            if (!this.gameState.gameStarted && !isPlayer && !showResult) {
                 if (this.ui.dealerLabel) this.ui.dealerLabel.SetStyles({ display: 'none' });
                 if (this.ui.dealerCards) this.ui.dealerCards.SetStyles({ display: 'none' });
             } else {
                 if (this.ui.dealerLabel) this.ui.dealerLabel.SetStyles({ display: 'flex' });
                 if (this.ui.dealerCards) this.ui.dealerCards.SetStyles({ display: 'flex' });
-                const dealerVal = this.calculateHandValue(this.gameState.dealerHand);
                 this.renderHand(this.ui.dealerCards, this.gameState.dealerHand, !this.gameState.gameStarted && this.gameState.dealerHand.length > 0);
             }
 
@@ -1913,7 +2016,7 @@
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE";
             this.ui.leaveBtn.SetStyles({ display: (isPlayer || isQueued) ? 'flex' : 'none' });
             this.ui.claimBtn.SetStyles({ display: 'flex' }); // CLAIM/TAKE HOST for others, GIVE UP/KEEP HOST for the host
-            if (this.olderHostRunning()) {
+            if (this._olderHost) {
                 this.ui.statusLabel.text = "This table runs an older version: everyone needs to rejoin";
                 this.ui.statusLabel.SetStyles({ display: 'flex', color: '#ff7043' });
             }
@@ -1926,7 +2029,7 @@
 
                 if (!player) {
                     slice.sRoot.SetStyles({ display: 'none' });
-                    slice.hRoot.SetStyles({ display: 'none' });
+                    this.showHandPanel(slice, i, false);
                     if (slice.wedgeMat) slice.wedgeMat.color = new BS.Vector4(0.15, 0.15, 0.15, 1);
                     continue;
                 }
@@ -1953,7 +2056,7 @@
                         valStr = `[${this.calculateHandValue(player.hand)} | ${this.calculateHandValue(player.splitHand)}]`;
                     }
                 }
-                slice.nameText.text = (player.name || scene.users[pid]?.name || "Player") + ` (🪙${chips} | 🏆${trophies}) ${valStr}`;
+                slice.nameText.text = cleanName(player.name || scene.users[pid]?.name) + ` (🪙${chips} | 🏆${trophies}) ${valStr}`;
                 
                 if (player.result) {
                     slice.nameText.text += ` - ${player.result}`;
@@ -1964,7 +2067,9 @@
                 // Update Timer Display
                 this.updateTimerDisplay();
 
-                if (pid === scene.localUser.uid) {
+                // The hand panel is only at your own seat. (While it is being built, updateUI runs again when it's there.)
+                this.showHandPanel(slice, i, pid === scene.localUser.uid);
+                if (pid === scene.localUser.uid && slice.handReady) {
                     slice.hRoot.SetStyles({ display: 'flex' });
                     
                     if (this.gameState.gameStarted) {
@@ -1981,14 +2086,10 @@
                         if (slice.controlsRow) slice.controlsRow.SetStyles({ display: 'none' });
                         if (slice.bettingRow) {
                             slice.bettingRow.SetStyles({ display: 'flex' });
-                            if (slice.betLabel) slice.betLabel.text = `Bet: ${player.bet || 10}`;
+                            if (slice.betLabel) slice.betLabel.text = `Bet: ${this.betFor(player, player.bet)}`;
                         }
                     }
 
-                    const handToRender = player.activeHandIndex === 2 ? (player.splitHand || player.hand) : player.hand;
-                    this.renderHand(slice.cardsContainer, handToRender, true);
-                } else {
-                    slice.hRoot.SetStyles({ display: 'none' });
                     const handToRender = player.activeHandIndex === 2 ? (player.splitHand || player.hand) : player.hand;
                     this.renderHand(slice.cardsContainer, handToRender, true);
                 }
@@ -2009,20 +2110,32 @@
         }
 
         renderHand(container, hand, showAll) {
-            if (container.children) {
-                while (container.children.length > 0) {
-                    container.RemoveChild(container.children[0]);
-                }
-            }
+            // The card labels are kept and used again: making new ones at every change left the old ones in
+            // the page's list of elements. Only a place whose card has changed is drawn.
+            const slots = container._cards = container._cards || [];
+            slots.slice(hand.length).forEach(slot => {
+                if (!slot.shown) return;
+                slot.shown = '';
+                slot.ready.then(() => { if (!slot.shown) slot.el.SetStyles({ display: 'none' }); });
+            });
             hand.forEach((card, idx) => {
                 const isHidden = !showAll && idx === 1;
                 const isRed = ['hearts', 'diamonds'].includes(card.suit);
-                const cardEl = container.panel.CreateLabel(undefined, container);
-                cardEl.Async().then(() => {
+                if (!slots[idx]) {
+                    const el = container.panel.CreateLabel(undefined, container);
+                    slots[idx] = { el, ready: el.Async(), shown: '' };
+                }
+                const slot = slots[idx], cardEl = slot.el;
+                const shown = isHidden ? 'back' : `${card.rank}|${card.suit}`;
+                if (slot.shown === shown) return;
+                slot.shown = shown;
+                slot.ready.then(() => {
+                    if (slot.shown !== shown) return; // changed again meanwhile
                     if (isHidden) {
                         // Card back — filled suit grid pattern on navy
                         cardEl.text = '\u2664\u25C7\n\u2667\u2661'; // ♤◇ / ♧♡
                         cardEl.SetStyles({
+                            display: 'flex',
                             width: '130px',
                             height: '175px',
                             backgroundColor: 'rgba(8, 13, 67, 1)',
@@ -2042,6 +2155,7 @@
                         const suit = this.getSuitSymbol(card.suit);
                         cardEl.text = rank + '\n' + suit;
                         cardEl.SetStyles({
+                            display: 'flex',
                             width: '130px',
                             height: '175px',
                             backgroundColor: 'rgba(255, 255, 255, 0.8)',
