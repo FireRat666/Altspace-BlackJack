@@ -259,7 +259,9 @@
         <h2>Features</h2>
         <ul>
           <li>Hit, stand, double down and split</li>
-          <li>Chips and bets per player</li>
+          <li>Chips and bets per player, starting from 1000 chips (and again if you lose them all)</li>
+          <li>AI players (easy or hard) to fill the table</li>
+          <li>A queue: anyone who joins during a round plays in the next one, or takes an AI player's seat when the table is full</li>
           <li>Disconnect handling</li>
           <li>If the host leaves, another player takes over as host after a few seconds, so timers and turns keep going</li>
           <li>Switches itself off when you are far from the table, and back on when you return</li>
@@ -272,8 +274,10 @@
         <h2>How to play</h2>
         <ol>
           <li>Click <strong>JOIN</strong> to take a seat.</li>
-          <li>Place your bet, then play your hand: hit, stand, double down or split.</li>
-          <li>The dealer plays by standard rules once everyone is done.</li>
+          <li>Set your bet with the buttons at your seat (10 at least). The host clicks <strong>START</strong> to deal, and can add AI players with <strong>+ AI</strong> and switch doubling and splitting on or off between rounds.</li>
+          <li>Everyone plays at the same time: hit, stand, double down or split. A round lasts 60 seconds, and anyone still playing then stands. A player who lets it run out twice in a row without a move leaves the table.</li>
+          <li>The dealer draws to 17 once everyone is done. A win pays 1:1 and a blackjack 3:2.</li>
+          <li>One player is the host. <strong>CLAIM HOST</strong> takes over when the host has left or isn't playing.</li>
           <li>The <strong>(i)</strong> button shows who made the game, opens this guide in your menu browser, and has a Donate button.</li>
         </ol>
       </section>
@@ -382,9 +386,8 @@
             transform.localPosition = new BS.Vector3(0, -0.05, 0);
         }
 
-        window.addEventListener("bs-loaded", async () => {
-            createFloor();
-        });
+        if (window.BS) createFloor(); // already loaded: the event has been and gone
+        else window.addEventListener("bs-loaded", () => createFloor());
       </script>
   </body>
 </html>

@@ -8,8 +8,10 @@ To try it, open <https://blackjack.firer.at> in Altspace or Banter.
 
 ## Features
 
-- Hit, stand, double down and split
-- Chips and bets per player
+- Hit, stand, double down and split (a 21 on a split hand is a plain 21, paid 1:1, not a blackjack)
+- Chips and bets per player, starting from 1000 chips (and again if you lose them all)
+- AI players (easy or hard) to fill the table
+- A queue: anyone who joins during a round plays in the next one, or takes an AI player's seat when the table is full
 - Disconnect handling
 - If the host leaves, another player takes over as host after a few seconds, so timers and turns keep going
 - Switches itself off when you are far from the table, and back on when you return
@@ -74,8 +76,11 @@ For more than one table in a space, give each one its own `instance`:
 ## How to play
 
 1. Click **JOIN** to take a seat.
-2. Place your bet, then play your hand: hit, stand, double down or split.
-3. The dealer plays by standard rules once everyone is done.
+2. Set your bet with the buttons at your seat (10 at least). The host clicks **START** to deal, and can add AI players with **+ AI** and switch doubling and splitting on or off between rounds.
+3. Everyone plays at the same time: hit, stand, double down or split. A round lasts 60 seconds, and anyone still playing then stands. A player who lets it run out twice in a row without a move leaves the table.
+4. The dealer draws to 17 once everyone is done. A win pays 1:1 and a blackjack 3:2.
+
+One player is the host. **CLAIM HOST** takes over when the host has left or isn't playing.
 
 ## Files
 
